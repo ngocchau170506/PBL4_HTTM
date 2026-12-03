@@ -112,6 +112,13 @@ export const getPriorityFleet = async () => {
         ? 'Phát hiện mắt nhắm hoặc nồng độ CO2 buồng lái vượt ngưỡng an toàn!'
         : 'Phương tiện đang di chuyển ổn định, các chỉ số an toàn bình thường.',
       countdownSeconds: countdownSec,
+      video_url: latestViolation?.videoUrl || null,
+      evidenceClip: latestViolation?.videoUrl
+        ? {
+            videoUrl: latestViolation.videoUrl,
+            aiConfidence: Math.round((latestViolation.aiConfidenceScore || 0.92) * 100),
+          }
+        : null,
       nearestRestStop: nearestStop,
       drowsinessOnset: isDanger ? {
         timestamp: onsetTime,

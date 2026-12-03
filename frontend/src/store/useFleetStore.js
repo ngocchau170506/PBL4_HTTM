@@ -160,12 +160,22 @@ export const useFleetStore = create((set, get) => ({
     const updatedFleet = get().liveFleet.map((v) => {
       const plate = v.plate || v.bien_so_xe;
       if (plate === newViolation.bien_so_xe) {
+        const vUrl = newViolation.video_url || newViolation.videoUrl || v.video_url;
         return {
           ...v,
           priorityLevel: "DANGER",
           priorityBadge: "CAN THIỆP GẤP",
           alertType: newViolation.ma_loai,
           alertDesc: newViolation.mo_ta,
+          video_url: vUrl,
+          evidenceClip: vUrl
+            ? {
+                videoUrl: vUrl,
+                aiConfidence: Math.round(
+                  (newViolation.ai_confidence_score || 0.92) * 100,
+                ),
+              }
+            : v.evidenceClip,
         };
       }
       return v;

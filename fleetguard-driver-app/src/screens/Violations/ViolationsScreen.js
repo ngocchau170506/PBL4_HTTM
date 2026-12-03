@@ -1,6 +1,6 @@
 import { FileVideo, Scale } from "lucide-react-native";
 import React, { useState } from "react";
-import { Alert, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Linking, ScrollView, StyleSheet, Text, View } from "react-native";
 import { COLORS } from "../../../mobileConfig";
 import AppButton from "../../components/common/AppButton";
 import AppCard from "../../components/common/AppCard";
@@ -65,12 +65,22 @@ export default function ViolationsScreen({ violations = [], onSubmitDispute }) {
                 title="Xem Clip 10s"
                 variant="secondary"
                 icon={FileVideo}
-                onPress={() =>
+                onPress={async () => {
+                  if (v.video_url && /^https?:\/\//i.test(v.video_url)) {
+                    try {
+                      await Linking.openURL(v.video_url);
+                      return;
+                    } catch {
+                      // fallback alert below
+                    }
+                  }
                   Alert.alert(
                     `Bằng chứng Video #${v.id}`,
-                    "Đang phát clip 10 giây trích xuất từ Ring Buffer RAM trên Raspberry Pi 4 (H.264 <= 2MB).",
-                  )
-                }
+                    v.video_url
+                      ? `Video URL: ${v.video_url}`
+                      : "Chưa có video bằng chứng cho vi phạm này.",
+                  );
+                }}
                 style={{ flex: 1 }}
               />
               {canDispute && (

@@ -5,6 +5,11 @@ import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import jwt from 'jsonwebtoken';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uploadsRootDir = path.resolve(__dirname, '../uploads');
 
 import { setupSwagger } from './config/swagger.js';
 import assetsRouter, { vehiclesRouter, routesRouter } from './modules/assets/assets.router.js';
@@ -141,7 +146,7 @@ app.use(
 			next();
 		}
 	},
-	express.static(path.join(process.cwd(), 'uploads')),
+	express.static(uploadsRootDir),
 );
 
 // Swagger API Documentation & Testing Interface

@@ -290,13 +290,31 @@ function showStoryboardFrame(idx) {
 async function openViolationReview(eventId, videoUrl) {
   CURRENT_REVIEW_EVENT_ID = eventId || "";
   const titleEl = document.getElementById("video-player-title");
+  const panel = document.getElementById("video-player-panel");
+  const msg = document.getElementById("video-player-msg");
+  const dl = document.getElementById("video-download-link");
+  const v = document.getElementById("video-player");
+
   if (titleEl) titleEl.textContent = `Xem & Thẩm định vi phạm — ${eventId}`;
+
   if (videoUrl) {
     playVideo(videoUrl);
   } else {
-    document.getElementById("video-player-panel").style.display = "block";
-    const v = document.getElementById("video-player");
-    if (v) v.removeAttribute("src");
+    panel.style.display = "block";
+    if (v) {
+      v.removeAttribute("src");
+      v.style.display = "none";
+    }
+    if (dl) dl.style.display = "none";
+    if (msg) {
+      msg.innerHTML = "⚠️ <em>Sự kiện này chỉ ghi nhận ảnh bằng chứng tĩnh từ Edge AI (chưa upload clip video .mp4). Vui lòng xem ảnh bằng chứng ở cột 'Ảnh' hoặc xem chuỗi khung hình bên dưới.</em>";
+      msg.style.color = "var(--amber)";
+    }
+  }
+
+  // Tự động cuộn mượt màn hình xuống khung Xem & Duyệt
+  if (panel) {
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
   }
   const sbBox = document.getElementById("storyboard-box");
   const noteEl = document.getElementById("review-note-input");
@@ -338,17 +356,33 @@ function playVideo(url) {
   const msg = document.getElementById("video-player-msg");
   const dl = document.getElementById("video-download-link");
   panel.style.display = "block";
-  if (dl) dl.href = clean;
-  if (msg) msg.textContent = `Đang tải clip: ${clean}`;
+  if (v) v.style.display = "block";
+  if (dl) {
+    dl.style.display = "inline";
+    dl.href = clean;
+  }
+  if (msg) {
+    msg.textContent = `Đang tải clip: ${clean}`;
+    msg.style.color = "var(--muted)";
+  }
   v.onerror = () => {
-    if (msg) msg.textContent = "Trình duyệt chưa phát được codec clip này — bạn có thể xem từng khung hình ngay bên dưới hoặc bấm 'Mở / Tải clip'.";
+    if (msg) {
+      msg.textContent = "Trình duyệt chưa phát được codec clip này — bạn có thể xem từng khung hình ngay bên dưới hoặc bấm 'Mở / Tải clip'.";
+      msg.style.color = "var(--amber)";
+    }
   };
   v.onloadeddata = () => {
-    if (msg) msg.textContent = `Đã sẵn sàng (${v.videoWidth}x${v.videoHeight}, ${v.duration ? v.duration.toFixed(1) + "s" : ""})`;
+    if (msg) {
+      msg.textContent = `Đã sẵn sàng (${v.videoWidth}x${v.videoHeight}, ${v.duration ? v.duration.toFixed(1) + "s" : ""})`;
+      msg.style.color = "var(--green)";
+    }
   };
   v.src = clean;
   v.load();
   v.play().catch(() => {});
+  if (panel) {
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 function renderCommands(rows) {

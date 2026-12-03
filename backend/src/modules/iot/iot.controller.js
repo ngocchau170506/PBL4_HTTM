@@ -1,4 +1,5 @@
 import * as iotService from './iot.service.js';
+import { uploadVideoToSupabase } from '../../common/services/storage.service.js';
 
 export const handleIngestTelemetry = async (req, res) => {
 	try {
@@ -57,9 +58,18 @@ export const handleCreateEdgeViolation = async (req, res) => {
 
 		let uploadedVideoUrl = bodyData.video_url || bodyData.videoUrl || null;
 		if (req.file) {
-			const backendUrl =
-				process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 3000}`;
-			uploadedVideoUrl = `${backendUrl}/uploads/videos/${req.file.filename}`;
+			const supabaseVideoUrl = await uploadVideoToSupabase(
+				req.file.path,
+				req.file.filename,
+				req.file.mimetype,
+			);
+			if (supabaseVideoUrl) {
+				uploadedVideoUrl = supabaseVideoUrl;
+			} else {
+				const backendUrl =
+					process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 3000}`;
+				uploadedVideoUrl = `${backendUrl}/uploads/videos/${req.file.filename}`;
+			}
 		}
 
 		const result = await iotService.processEdgeViolation({
