@@ -65,21 +65,49 @@ def map_alert_to_pbl4_code(alert_type: Optional[str]) -> str:
     return "PHONE_DISTRACTION"
 
 
-def build_pbl4_telemetry_body(vehicle_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def build_pbl4_telemetry_body(
+    vehicle_id: str,
+    payload: Dict[str, Any],
+    fallback_pos: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Build JSON matching PBL4_HTTM backend/src/modules/iot/iot.service.js:processIotDataPacket."""
     gps = payload.get("gps") or {}
     mq = payload.get("mq135") or {}
+    eff_speed = float(gps.get("speed_kmh") or 0.0)
+    eff_lat = None
+    eff_lon = None
+    if gps.get("is_valid") and gps.get("lat") is not None and gps.get("lon") is not None:
+        eff_lat = float(gps["lat"])
+        eff_lon = float(gps["lon"])
+    else:
+        ph_gps = (payload.get("bluetooth_phone") or {}).get("phone_gps") or {}
+        if ph_gps.get("is_valid", True) and ph_gps.get("lat") is not None and ph_gps.get("lon") is not None:
+            eff_lat = float(ph_gps["lat"])
+            eff_lon = float(ph_gps["lon"])
+            if ph_gps.get("speed_kmh") is not None:
+                eff_speed = float(ph_gps["speed_kmh"])
+        elif (
+            isinstance(fallback_pos, dict)
+            and fallback_pos.get("is_live")
+            and fallback_pos.get("lat") is not None
+            and fallback_pos.get("lon") is not None
+        ):
+            eff_lat = float(fallback_pos["lat"])
+            eff_lon = float(fallback_pos["lon"])
+            if fallback_pos.get("speed_kmh") is not None:
+                eff_speed = float(fallback_pos["speed_kmh"])
+
     body: Dict[str, Any] = {
         "device_id": config.PBL4_DEVICE_ID or vehicle_id,
-        "toc_do_kmh": float(gps.get("speed_kmh") or 0.0),
+        "toc_do_kmh": eff_speed,
         "co2_ppm": float(mq.get("co2_ppm") if mq.get("co2_ppm") is not None else (mq.get("ppm") or 400.0)),
         # Keep aiViolationFlag null here so Node.js won't insert a placeholder sample video;
         # real stitched violations are sent via /api/v1/edge/violations once MP4 is ready!
         "aiViolationFlag": None,
     }
-    if gps.get("is_valid") and gps.get("lat") is not None and gps.get("lon") is not None:
-        body["vi_do_gps"] = float(gps["lat"])
-        body["kinh_do_gps"] = float(gps["lon"])
+    if eff_lat is not None and eff_lon is not None:
+        body["vi_do_gps"] = eff_lat
+        body["kinh_do_gps"] = eff_lon
     if config.PBL4_TRIP_ID:
         try:
             body["trip_id"] = int(config.PBL4_TRIP_ID)
@@ -221,7 +249,13 @@ class PBL4BridgeClient:
         except queue.Full:
             return False
 
-    def forward_telemetry(self, vehicle_id: str, payload: Dict[str, Any], now_mono: Optional[float] = None) -> None:
+    def forward_telemetry(
+        self,
+        vehicle_id: str,
+        payload: Dict[str, Any],
+        now_mono: Optional[float] = None,
+        fallback_pos: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if not self.enabled:
             return
         now_m = time.monotonic() if now_mono is None else float(now_mono)
@@ -243,7 +277,7 @@ class PBL4BridgeClient:
             self._enqueue({
                 "kind": "telemetry",
                 "vehicle_id": vehicle_id,
-                "body": build_pbl4_telemetry_body(vehicle_id, payload),
+                "body": build_pbl4_telemetry_body(vehicle_id, payload, fallback_pos=fallback_pos),
             })
         if due_hb:
             self._enqueue({

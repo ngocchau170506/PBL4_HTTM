@@ -24,8 +24,7 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from server_ai.server_core import (
     analytics,
@@ -263,6 +262,68 @@ async def auth_login(request: Request):
     return resp
 
 
+@app.post("/api/v1/auth/account_login")
+async def auth_account_login(request: Request):
+    """Direct username/password login for Expo App (supports driver_phone & admin without Web-Admin OTP)."""
+    ip = auth.client_ip_of(request)
+    if not auth.check_rate_limit(f"account_login:{ip}", limit=20, window_s=60.0):
+        auth.audit(request, 429, detail="account_login_rate_limited")
+        raise HTTPException(status_code=429, detail="Qua nhieu lan thu dang nhap, vui long cho 1 phut")
+    body = await _read_json_dict(request)
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    requested_vid = str(body.get("vehicle_id") or "").strip().upper()
+    acc = auth.authenticate_account(username, password)
+    if not acc:
+        auth.audit(request, 401, requested_vid or None, detail="account_login_failed")
+        raise HTTPException(status_code=401, detail="Sai ten dang nhap hoac mat khau")
+
+    role = acc["role"]
+    eff_vid = requested_vid or str(acc.get("vehicle_id") or "XE-01").strip().upper()
+    token = secrets.token_hex(24)
+    auth.issue_token(token, role)
+    if role == "driver_phone":
+        bluetooth_hub.bind_driver_phone_session(eff_vid, token, acc.get("driver_id"))
+
+    request.state.role = role
+    request.state.token = token
+    auth.audit(request, 200, eff_vid, detail=f"account_login_ok:{acc['username']}:{role}")
+    return {
+        "ok": True,
+        "token": token,
+        "role": role,
+        "is_admin": role in ("operator", "admin"),
+        "username": acc["username"],
+        "driver_id": acc.get("driver_id") or acc["username"].upper(),
+        "driver_name": acc.get("driver_name") or acc["username"],
+        "vehicle_id": eff_vid,
+    }
+
+
+@app.get("/api/v1/admin/accounts")
+def admin_list_accounts(role: str = Depends(auth.require_role("admin"))):
+    return {"ok": True, "accounts": auth.list_accounts()}
+
+
+@app.post("/api/v1/admin/accounts")
+async def admin_upsert_account(request: Request, role: str = Depends(auth.require_role("admin"))):
+    body = await _read_json_dict(request)
+    try:
+        acc = auth.upsert_account(
+            username=str(body.get("username") or ""),
+            password=str(body.get("password") or ""),
+            role=str(body.get("role") or "driver_phone"),
+            driver_id=body.get("driver_id"),
+            driver_name=body.get("driver_name"),
+            vehicle_id=str(body.get("vehicle_id") or "XE-01"),
+            active=bool(body.get("active", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    auth.audit(request, 200, acc.get("vehicle_id"), detail=f"upsert_account:{acc['username']}:{acc['role']}")
+    return {"ok": True, "account": acc}
+
+
 @app.post("/api/v1/auth/logout")
 def auth_logout(request: Request):
     """Clear HttpOnly web_token session cookie cleanly."""
@@ -421,7 +482,12 @@ def _handle_telemetry(payload: dict, via_esp_bridge: bool = False) -> dict:
         )
 
     analytics.run_watchdog_checks(vehicle_id, payload)
-    pbl4_bridge.forward_telemetry(vehicle_id, payload)
+    resolved_pos = None
+    if pbl4_bridge.enabled and not gps_valid:
+        v_now = database.get_vehicle(vehicle_id)
+        if v_now:
+            resolved_pos = geo_engine.resolve_vehicle_position(v_now, now_s=now_s)
+    pbl4_bridge.forward_telemetry(vehicle_id, payload, fallback_pos=resolved_pos)
     broker.publish("telemetry", {"vehicle_id": vehicle_id, "via_esp_bridge": via_esp_bridge, "payload": payload})
 
     # Always include cmd_uid so Pi can ACK every delivered command (fixes S1!)
@@ -1052,12 +1118,14 @@ def phone_status(request: Request, vehicle_id: str, role: str = Depends(auth.req
         "vehicle_id": vehicle_id,
         "vehicle_status": (v or {}).get("status", "OFFLINE"),
         "last_seen": (v or {}).get("last_seen"),
+        "stream_url": (v or {}).get("stream_url"),
         "camera": t.get("camera") or {},
         "driver_state": ds,
         "calibration": ds.get("calibration") or {},
         "drowsy_escalation": ds.get("drowsy_escalation") or {},
         "monitoring": ds.get("monitoring") or {},
         "esp": t.get("esp") or {},
+        "mq135": t.get("mq135") or {},
         "gps": t.get("gps") or {},
         "pi": t.get("pi") or {},
         "remote_config": cmds.get_remote_config(vehicle_id),
@@ -1571,23 +1639,13 @@ async def stream_events(request: Request, role: str = Depends(auth.require_role(
     )
 
 
-if config.STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static")
-
-_APP_IOT_DIR = config.BASE_DIR.parent / "APP_IOT"
-if _APP_IOT_DIR.exists():
-    app.mount("/app_iot", StaticFiles(directory=str(_APP_IOT_DIR)), name="app_iot")
-
-
-@app.get("/driver")
-def driver_pwa_index():
-    driver_html = _APP_IOT_DIR / "driver.html"
-    if not driver_html.exists():
-        raise HTTPException(status_code=404, detail="APP_IOT/driver.html chua duoc cai dat")
-    return RedirectResponse(url="/app_iot/driver.html", status_code=307)
-
-
 @app.get("/")
-@app.get("/login")
-def dashboard_index():
-    return FileResponse(str(config.STATIC_DIR / "index.html"))
+def api_root():
+    return {
+        "ok": True,
+        "service": config.SERVICE_NAME,
+        "mode": "api_only",
+        "client": "driver_app_expo",
+        "web_ui_removed": True,
+        "health": "/api/v1/health",
+    }

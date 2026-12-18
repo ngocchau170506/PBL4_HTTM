@@ -823,10 +823,13 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
             try:
                 clean = np.zeros((120, 160, 3), dtype=np.uint8)
                 srv.update_frame(1, clean, {"driver_state": {"alert_type": "NORMAL"}}, is_stale=False)
-                # Viewer HTML served at /
+                # Read-only Hardware Live Monitor HTML served at /
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r_html:
                     self.assertEqual(r_html.status, 200)
-                    self.assertIn("Camera Trực Tiếp", r_html.read().decode("utf-8"))
+                    html_txt = r_html.read().decode("utf-8")
+                    self.assertIn("Live Camera", html_txt)
+                    self.assertIn("ESP32 #1", html_txt)
+                    self.assertIn("ESP32 #2", html_txt)
                 # Login issues HttpOnly cookie web_token enabling /api/live_meta
                 req_login = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/web_login",
@@ -1580,10 +1583,6 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
         import http.client
 
         with tempfile.TemporaryDirectory() as td:
-            app_dir = Path(td) / "APP_IOT"
-            app_dir.mkdir()
-            (app_dir / "driver.html").write_text("<!doctype html><title>Driver App</title>", encoding="utf-8")
-            (app_dir / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
             vdir = Path(td) / "violations"
             vdir.mkdir()
             audit = AuditLogger(Path(td) / "audit")
@@ -1603,7 +1602,6 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
                 audit,
                 vdir,
                 enable_live_stream=False,
-                app_iot_dir=app_dir,
             )
             port_off = srv_off.start()
             try:
@@ -1613,7 +1611,7 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
                 h_data = json.loads(r_h.read().decode("utf-8"))
                 self.assertEqual(r_h.status, 200)
                 self.assertEqual(h_data["target"], "pi_local")
-                self.assertTrue(h_data["app_iot_available"])
+                self.assertTrue(h_data["web_ui_removed"])
                 conn.close()
 
                 for method, path, body, hdrs in [
@@ -1636,8 +1634,8 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
             finally:
                 srv_off.close()
 
-            # 2. enable_live_stream=True -> /driver (307), /app_iot/driver.html (200), path traversal (403),
-            #    /api/app_status (401 -> 200), POST /api/control (403 viewer -> 200 operator), CORS LAN allow / evil deny
+            # 2. enable_live_stream=True -> legacy web routes (/driver, /app_iot/*) remain 404,
+            #    while /api/app_status (401 -> 200), POST /api/control (403 viewer -> 200 operator), CORS LAN allow / evil deny work
             cmds_seen = []
             srv_on = MiniWebServer(
                 "127.0.0.1",
@@ -1648,7 +1646,6 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
                 vdir,
                 on_control_cmd=lambda cmd: (cmds_seen.append(cmd) or True, "CALIBRATION_STARTED"),
                 enable_live_stream=True,
-                app_iot_dir=app_dir,
             )
             port_on = srv_on.start()
             try:
@@ -1659,32 +1656,13 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
                     is_stale=False,
                 )
 
-                # GET /driver -> 307 redirect to /app_iot/driver.html
-                c = http.client.HTTPConnection("127.0.0.1", port_on, timeout=2)
-                c.request("GET", "/driver")
-                r_drv = c.getresponse()
-                r_drv.read()
-                self.assertEqual(r_drv.status, 307)
-                self.assertEqual(r_drv.getheader("Location"), "/app_iot/driver.html")
-                c.close()
-
-                # GET /app_iot/driver.html -> 200 OK
-                c = http.client.HTTPConnection("127.0.0.1", port_on, timeout=2)
-                c.request("GET", "/app_iot/driver.html")
-                r_html = c.getresponse()
-                html_body = r_html.read().decode("utf-8")
-                self.assertEqual(r_html.status, 200)
-                self.assertIn("text/html", r_html.getheader("Content-Type") or "")
-                self.assertIn("Driver App", html_body)
-                c.close()
-
-                # Path traversal & disallowed extension -> 403
-                for bad_path in ("/app_iot/../pi_edge/core/config.py", "/app_iot/%2e%2e/pi_edge/core/config.py", "/app_iot/secret.py"):
+                # Legacy Web App routes MUST return 404 (removed in favor of unified Expo app)
+                for removed_path in ("/driver", "/app_iot/driver.html", "/app_iot/../pi_edge/core/config.py"):
                     c = http.client.HTTPConnection("127.0.0.1", port_on, timeout=2)
-                    c.request("GET", bad_path)
-                    r_bad = c.getresponse()
-                    r_bad.read()
-                    self.assertEqual(r_bad.status, 403, f"Expected 403 for {bad_path}")
+                    c.request("GET", removed_path)
+                    r_rem = c.getresponse()
+                    r_rem.read()
+                    self.assertEqual(r_rem.status, 404, f"Expected 404 for removed route {removed_path}")
                     c.close()
 
                 # GET /api/app_status -> 401 without token, 200 with viewer token
@@ -2027,6 +2005,114 @@ class TestPiEdgeSecurityAndPerf(unittest.TestCase):
         self.assertEqual(r_wake.mode, "AUTO")
         self.assertFalse(r_wake.alerts_suppressed)
         self.assertEqual(r_wake.event, "MONITORING_AUTO_RESUMED_BY_SPEED")
+
+    def test_36_phone_gps_fallback_ble_http_and_hardware_priority(self):
+        import urllib.error
+        import urllib.request
+        from pi_edge.app.main import PhoneGpsFallbackCache
+        from pi_edge.comms.esp_ble_client import EspBleHubClient, classify_ble_hub_line
+
+        # 1. BLE hub line classifier & EspBleHubClient callback for EVT,PHONE_GPS,{...}
+        self.assertEqual(classify_ble_hub_line('EVT,PHONE_GPS,{"lat":16.05,"lon":108.20}')[0], "PHONE_GPS")
+        received_ble = []
+        hub = EspBleHubClient(mode="MOCK", on_phone_gps=lambda g: received_ble.append(g))
+        # Reject invalid (0,0) and >500m accuracy
+        hub.handle_incoming_line('EVT,PHONE_GPS,{"lat":0.0,"lon":0.0,"accuracy_m":5.0}')
+        hub.handle_incoming_line('EVT,PHONE_GPS,{"lat":16.0544,"lon":108.2022,"accuracy_m":900.0}')
+        self.assertEqual(len(received_ble), 0)
+        # Accept valid phone GNSS over BLE
+        hub.handle_incoming_line(
+            'EVT,PHONE_GPS,{"is_valid":true,"lat":16.054412,"lon":108.202234,"speed_kmh":28.5,"accuracy_m":7.2,"heading_deg":145.0,"source":"phone_gnss_ble"}'
+        )
+        self.assertEqual(len(received_ble), 1)
+        self.assertAlmostEqual(received_ble[0]["lat"], 16.054412, places=6)
+        self.assertEqual(received_ble[0]["source"], "phone_gnss_ble")
+
+        # 2. PhoneGpsFallbackCache enforces strict hardware-first priority & TTL expiry
+        cache = PhoneGpsFallbackCache(ttl_s=30.0)
+        bad_res = cache.ingest({"lat": 0.0, "lon": 0.0}, now_mono=100.0)
+        self.assertFalse(bad_res["ok"])
+        ok_res = cache.ingest({"phone_gps": received_ble[0]}, now_mono=100.0)
+        self.assertTrue(ok_res["ok"])
+
+        hw_fix = {"is_valid": True, "lat": 16.0700, "lon": 108.2200, "speed_kmh": 40.0, "source": "esp32_hub_gps"}
+        hw_nofix = {"is_valid": False, "lat": None, "lon": None, "speed_kmh": 0.0, "source": "esp32_hub_gps"}
+
+        # Hardware GPS valid -> MUST prefer hardware GPS and NOT attach phone_gps to bluetooth_phone
+        self.assertEqual(cache.resolve_effective_gps(hw_fix, now_mono=105.0)["source"], "esp32_hub_gps")
+        bt_with_hw = cache.merge_into_bluetooth_block({"hub_connected": True, "phone_connected": True}, hw_gps_valid=True, now_mono=105.0)
+        self.assertNotIn("phone_gps", bt_with_hw)
+
+        # Hardware GPS NO FIX -> MUST attach phone_gps to bluetooth_phone (even when bt_block is None!)
+        self.assertEqual(cache.resolve_effective_gps(hw_nofix, now_mono=105.0)["source"], "phone_gnss_ble")
+        bt_fallback = cache.merge_into_bluetooth_block(None, hw_gps_valid=False, now_mono=105.0)
+        self.assertIsNotNone(bt_fallback)
+        self.assertTrue(bt_fallback["phone_connected"])
+        self.assertAlmostEqual(bt_fallback["phone_gps"]["lat"], 16.054412, places=6)
+
+        # Expired beyond TTL (30s) -> fallback stops cleanly
+        self.assertIsNone(cache.get_fresh(now_mono=135.0))
+        self.assertIsNone(cache.merge_into_bluetooth_block(None, hw_gps_valid=False, now_mono=135.0))
+
+        # 3. MiniWebServer POST /api/phone_gps auth (401 without token, 200 with viewer token, 400 invalid)
+        with tempfile.TemporaryDirectory() as td:
+            access = EdgeAccessController.from_env(
+                env={
+                    "ENV_PROFILE": "lab",
+                    "WEB_VIEWER_TOKEN": "viewer_tok_gps_12345",
+                    "WEB_OPERATOR_TOKEN": "oper_tok_gps_12345",
+                    "WEB_ADMIN_TOKEN": "admin_tok_gps_12345",
+                }
+            )
+            audit = AuditLogger(Path(td) / "audit")
+            web_cache = PhoneGpsFallbackCache(ttl_s=30.0)
+            srv = MiniWebServer(
+                host="127.0.0.1",
+                port=0,
+                web_mode="full_local",
+                access=access,
+                audit=audit,
+                violations_dir=Path(td),
+                on_phone_gps=lambda d: web_cache.ingest(d, default_source="phone_gnss_pi"),
+                enable_live_stream=True,
+            )
+            port = srv.start()
+            try:
+                url = f"http://127.0.0.1:{port}/api/phone_gps"
+                body_ok = json.dumps({"phone_gps": {"lat": 16.0612, "lon": 108.2112, "speed_kmh": 18.0, "accuracy_m": 9.0}}).encode("utf-8")
+                # Unauthenticated -> 401
+                req_noauth = urllib.request.Request(url, data=body_ok, headers={"Content-Type": "application/json"}, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_noauth, timeout=2.0)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # Authenticated viewer -> 200 & cached
+                req_ok = urllib.request.Request(
+                    url,
+                    data=body_ok,
+                    headers={"Content-Type": "application/json", "X-Auth-Token": "viewer_tok_gps_12345"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(parsed["ok"])
+                fresh = web_cache.get_fresh()
+                self.assertIsNotNone(fresh)
+                self.assertAlmostEqual(fresh["lat"], 16.0612, places=4)
+
+                # Invalid coordinates -> 400
+                req_bad = urllib.request.Request(
+                    url,
+                    data=json.dumps({"phone_gps": {"lat": 0.0, "lon": 0.0}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Auth-Token": "viewer_tok_gps_12345"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(req_bad, timeout=2.0)
+                self.assertEqual(ctx_bad.exception.code, 400)
+            finally:
+                srv.close()
 
 
 if __name__ == "__main__":

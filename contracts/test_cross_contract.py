@@ -506,6 +506,21 @@ class TestCrossSystemContract(unittest.TestCase):
         self.assertEqual(sync.drain_spool_once(), 1)
         self.sdv.verifier_engine._queue.join()
 
+        # Policy: PENDING_REVIEW after CNN does NOT auto-deduct; operator confirms HUMAN_CONFIRMED to deduct
+        sc_pending = self.tc.get(
+            "/api/v1/phone/score_summary?vehicle_id=XE-CROSS-01",
+            headers={"Authorization": f"Bearer {ptok}"},
+        ).json()
+        self.assertEqual(sc_pending["current_score"], 100.0)
+
+        r_conf = self.tc.post(
+            f"/api/v1/violations/{v_eid}/review",
+            headers=self.op_h,
+            json={"decision": "HUMAN_CONFIRMED", "note": "Operator xac nhan tru diem"},
+        )
+        self.assertEqual(r_conf.status_code, 200)
+        self.assertTrue(r_conf.json()["penalty_applied"])
+
         sc_before = self.tc.get(
             "/api/v1/phone/score_summary?vehicle_id=XE-CROSS-01",
             headers={"Authorization": f"Bearer {ptok}"},

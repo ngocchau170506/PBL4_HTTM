@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -31,13 +32,6 @@ from pi_edge.core.access_control import AuditLogger, EdgeAccessController, is_al
 MAX_POST_BODY_BYTES = 128 * 1024  # 128 KB max for Pi edge JSON commands
 MAX_STREAM_CLIENTS = 2  # Never let MJPEG streams starve /api/control or /api/v1/health (6-worker pool)!
 ALLOWED_EVIDENCE_EXTS = {".jpg", ".jpeg", ".mp4", ".webm"}
-ALLOWED_APP_IOT_EXTS = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-}
 
 
 def _allowed_lan_origin(origin: str) -> Optional[str]:
@@ -73,33 +67,38 @@ def _allowed_lan_origin(origin: str) -> Optional[str]:
         return None
     return f"{parsed.scheme}://{parsed.netloc}"
 
+
 _LIVE_VIEWER_HTML = """<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PI_AI — Camera Trực Tiếp (Pi 4 Edge)</title>
+<title>PI_AI — Live Camera &amp; Giám Sát Thiết Bị (Pi 4)</title>
 <style>
   body{margin:0;background:#0b1220;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}
   header{display:flex;justify-content:space-between;align-items:center;padding:12px 18px;background:#111827;border-bottom:1px solid #1f2937;flex-wrap:wrap;gap:8px}
   h1{margin:0;font-size:16px}
-  .wrap{max-width:980px;margin:16px auto;padding:0 14px}
+  .sub{font-size:11px;color:#64748b;margin-top:2px}
+  .wrap{max-width:1040px;margin:16px auto;padding:0 14px}
   .card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;margin-bottom:14px}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   input{background:#0b1220;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:8px 10px;flex:1;min-width:220px}
   button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:600;cursor:pointer}
   button.ghost{background:#1f2937;color:#cbd5e1}
-  #cam-img{width:100%;max-height:72vh;object-fit:contain;background:#000;border-radius:8px;border:1px solid #1f2937;display:block}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:10px}
+  #cam-img{width:100%;max-height:68vh;object-fit:contain;background:#000;border-radius:8px;border:1px solid #1f2937;display:block}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:12px}
   .kpi{background:#0b1220;border:1px solid #1f2937;border-radius:8px;padding:10px}
   .kpi .lbl{font-size:11px;color:#94a3b8}
-  .kpi .val{font-size:15px;font-weight:700;margin-top:3px}
+  .kpi .val{font-size:14px;font-weight:700;margin-top:4px;word-break:break-word}
   .ok{color:#22c55e} .warn{color:#f59e0b} .err{color:#ef4444}
 </style>
 </head>
 <body>
 <header>
-  <h1>PI_AI — Camera Trực Tiếp &amp; Giám Sát Pi 4 (Offline 100%)</h1>
+  <div>
+    <h1>PI_AI — Live Camera &amp; Số Liệu Phần Cứng (Pi 4 Edge — Offline 100%)</h1>
+    <div class="sub">Trang kỹ thuật chỉ đọc • Không điều khiển nghiệp vụ (toàn bộ nghiệp vụ dùng App Expo)</div>
+  </div>
   <div class="row">
     <span id="hdr-status" style="font-size:12px;color:#94a3b8">Đang kiểm tra phiên...</span>
     <button class="ghost" onclick="logout()">Đăng xuất</button>
@@ -107,10 +106,10 @@ _LIVE_VIEWER_HTML = """<!DOCTYPE html>
 </header>
 <div class="wrap">
   <div id="login-card" class="card" style="display:none">
-    <p style="margin:0 0 8px;font-size:13px;color:#94a3b8">Nhập <code>WEB_VIEWER_TOKEN</code> hoặc <code>WEB_ADMIN_TOKEN</code> (từ <code>pi.env</code>) để mở luồng Camera trực tiếp:</p>
+    <p style="margin:0 0 8px;font-size:13px;color:#94a3b8">Nhập <code>WEB_VIEWER_TOKEN</code> (từ <code>pi.env</code>) để mở Live Camera &amp; xem thông số thiết bị:</p>
     <div class="row">
-      <input id="tok" type="password" placeholder="Nhập token Pi (WEB_VIEWER_TOKEN / WEB_ADMIN_TOKEN)" onkeydown="if(event.key==='Enter')login()">
-      <button onclick="login()">Mở Camera</button>
+      <input id="tok" type="password" placeholder="Nhập WEB_VIEWER_TOKEN của Pi 4" onkeydown="if(event.key==='Enter')login()">
+      <button onclick="login()">Mở Live Camera</button>
     </div>
     <p id="login-err" class="err" style="margin:8px 0 0;font-size:12px"></p>
   </div>
@@ -120,11 +119,13 @@ _LIVE_VIEWER_HTML = """<!DOCTYPE html>
       <div class="kpi"><div class="lbl">Trạng thái AI</div><div id="m-ai" class="val">-</div></div>
       <div class="kpi"><div class="lbl">Cân chỉnh 10s</div><div id="m-cal" class="val">-</div></div>
       <div class="kpi"><div class="lbl">Camera / AI FPS</div><div id="m-fps" class="val">-</div></div>
-      <div class="kpi"><div class="lbl">Nhiệt Pi / Sụt áp</div><div id="m-temp" class="val">-</div></div>
-      <div class="kpi"><div class="lbl">GPS ESP32 #2</div><div id="m-gps" class="val">-</div></div>
-      <div class="kpi"><div class="lbl">CO2 (MQ-135)</div><div id="m-co2" class="val">-</div></div>
+      <div class="kpi"><div class="lbl">Nhiệt Pi / Nguồn (Throttled)</div><div id="m-temp" class="val">-</div></div>
+      <div class="kpi"><div class="lbl">ESP32 #1 (Loa / MQ-135 CO2)</div><div id="m-esp1" class="val">-</div></div>
+      <div class="kpi"><div class="lbl">ESP32 #2 (BLE / Survival / Heap)</div><div id="m-esp2" class="val">-</div></div>
+      <div class="kpi"><div class="lbl">GPS UART2 (ESP32 #2)</div><div id="m-gps" class="val">-</div></div>
+      <div class="kpi"><div class="lbl">Chế độ giám sát</div><div id="m-mode" class="val">-</div></div>
     </div>
-    <div id="m-gps-detail" style="margin-top:8px;font-size:12px;color:#94a3b8"></div>
+    <div id="m-gps-detail" style="margin-top:10px;font-size:12px;color:#94a3b8"></div>
   </div>
 </div>
 <script>
@@ -133,8 +134,7 @@ async function checkSession() {
   try {
     const r = await fetch('/api/live_meta', { credentials: 'same-origin' });
     if (r.ok) {
-      const d = await r.json();
-      showViewer(d);
+      showViewer(await r.json());
       return;
     }
   } catch (_) {}
@@ -168,34 +168,54 @@ function updateMeta(d) {
   const pi = st.pi || {};
   const gps = st.gps || {};
   const mq = st.mq135 || {};
+  const esp = st.esp || {};
+  const mon = ds.monitoring || {};
+
   const alertEl = document.getElementById('m-ai');
   const at = ds.alert_type || 'NORMAL';
   alertEl.textContent = at + (st.camera && st.camera.face_detected ? ' (Có mặt)' : ' (Chưa thấy mặt)');
   alertEl.className = 'val ' + (at === 'NORMAL' ? 'ok' : 'err');
-  document.getElementById('m-fps').textContent = (pi.camera_fps ?? 0) + ' / ' + (pi.ai_fps ?? 0);
+
+  document.getElementById('m-fps').textContent = (pi.camera_fps ?? 0) + ' / ' + (pi.ai_fps ?? 0) + ' FPS';
+
   const cal = ds.calibration || {};
   const calEl = document.getElementById('m-cal');
-  if (calEl) {
-    if (cal.state === 'RUNNING') {
-      calEl.textContent = 'ĐANG ĐO ' + Number(cal.progress_s || 0).toFixed(1) + 's/' + Number(cal.duration_s || 10).toFixed(0) + 's';
-      calEl.className = 'val warn';
-    } else if (cal.locked) {
-      calEl.textContent = 'ĐÃ KHÓA (EAR<=' + Number(cal.ear_closed_threshold || 0.18).toFixed(2) + ')';
-      calEl.className = 'val ok';
-    } else if (cal.state === 'DONE') {
-      calEl.textContent = 'TẠM (EAR<=' + Number(cal.ear_closed_threshold || 0.18).toFixed(2) + ')';
-      calEl.className = 'val ok';
-    } else if (cal.state === 'FAILED') {
-      calEl.textContent = 'CHƯA THẤY MẶT';
-      calEl.className = 'val err';
-    } else {
-      calEl.textContent = 'CHỜ CAMERA';
-      calEl.className = 'val warn';
-    }
+  if (cal.state === 'RUNNING') {
+    calEl.textContent = 'ĐANG ĐO ' + Number(cal.progress_s || 0).toFixed(1) + 's/' + Number(cal.duration_s || 10).toFixed(0) + 's';
+    calEl.className = 'val warn';
+  } else if (cal.locked) {
+    calEl.textContent = 'ĐÃ KHÓA (EAR<=' + Number(cal.ear_closed_threshold || 0.18).toFixed(2) + ')';
+    calEl.className = 'val ok';
+  } else if (cal.state === 'DONE') {
+    calEl.textContent = 'TẠM (EAR<=' + Number(cal.ear_closed_threshold || 0.18).toFixed(2) + ')';
+    calEl.className = 'val ok';
+  } else if (cal.state === 'FAILED') {
+    calEl.textContent = 'CHƯA THẤY MẶT';
+    calEl.className = 'val err';
+  } else {
+    calEl.textContent = 'CHỜ CAMERA';
+    calEl.className = 'val warn';
   }
+
   const tEl = document.getElementById('m-temp');
-  tEl.textContent = (pi.cpu_temp_c ?? '-') + '°C | ' + (pi.throttled || '0x0');
+  const volt = pi.core_voltage_v != null ? (' | ' + Number(pi.core_voltage_v).toFixed(2) + 'V') : '';
+  tEl.textContent = (pi.cpu_temp_c ?? '-') + '°C | ' + (pi.throttled || '0x0') + volt;
   tEl.className = 'val ' + ((pi.cpu_temp_c || 0) >= 80 ? 'err' : ((pi.cpu_temp_c || 0) >= 70 ? 'warn' : 'ok'));
+
+  const esp1El = document.getElementById('m-esp1');
+  const co2Val = mq.co2_ppm ?? esp.co2_ppm;
+  const esp1Ok = esp.audio_connected !== false;
+  esp1El.textContent = (esp1Ok ? 'OK' : 'OFFLINE') + ' | CO2: ' + (co2Val != null ? Math.round(co2Val) + ' ppm' : '-');
+  esp1El.className = 'val ' + (!esp1Ok ? 'err' : ((co2Val || 0) >= 1500 ? 'err' : ((co2Val || 0) >= 1000 ? 'warn' : 'ok')));
+
+  const esp2El = document.getElementById('m-esp2');
+  const bt = st.bluetooth_phone || {};
+  const hubOk = bt.hub_connected ?? esp.ble_hub_connected;
+  const phoneOk = Boolean(bt.phone_connected);
+  const heapKb = bt.free_heap != null ? (' | ' + Math.round(bt.free_heap / 1024) + 'KB') : '';
+  esp2El.textContent = (hubOk === false ? 'OFFLINE' : 'OK') + ' | BLE: ' + (phoneOk ? 'ĐÃ NỐI' : 'CHỜ') + heapKb;
+  esp2El.className = 'val ' + (hubOk === false ? 'err' : (phoneOk ? 'ok' : 'warn'));
+
   const gEl = document.getElementById('m-gps');
   if (gps.is_valid && gps.lat != null && gps.lon != null) {
     gEl.textContent = 'FIX (' + (gps.satellites || 0) + ' sat)';
@@ -212,12 +232,15 @@ function updateMeta(d) {
       (gps.sats_in_view != null ? (' | Vệ tinh nhìn thấy: ' + gps.sats_in_view) : '') +
       (gps.gps_rx_bytes != null ? (' | UART2 bytes: ' + gps.gps_rx_bytes) : '');
   }
-  document.getElementById('m-co2').textContent = Math.round(mq.co2_ppm || 0) + ' ppm';
+
+  const modeEl = document.getElementById('m-mode');
+  modeEl.textContent = mon.mode || 'AUTO';
+  modeEl.className = 'val ok';
 }
 function showViewer(initial) {
   document.getElementById('login-card').style.display = 'none';
   document.getElementById('view-card').style.display = 'block';
-  document.getElementById('hdr-status').textContent = 'Đang xem trực tiếp (' + (initial.role || 'viewer') + ')';
+  document.getElementById('hdr-status').textContent = 'Đang giám sát (' + (initial.role || 'viewer') + ')';
   const img = document.getElementById('cam-img');
   if (!img.src || !img.src.includes('/stream')) img.src = '/stream?t=' + Date.now();
   updateMeta(initial);
@@ -261,6 +284,28 @@ class _BoundedHTTPServer(HTTPServer):
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
+class _BoundedHTTPSServer(_BoundedHTTPServer):
+    """TLS-wrapped bounded HTTP server (runs handshake in worker thread so slow/rejected TLS never stalls accept)."""
+
+    def __init__(self, addr, handler_cls, ssl_context: ssl.SSLContext, max_workers: int = 6):
+        self._ssl_context = ssl_context
+        super().__init__(addr, handler_cls, max_workers=max_workers)
+
+    def _handle_one(self, request, client_address):
+        tls_sock = None
+        try:
+            request.settimeout(5.0)
+            tls_sock = self._ssl_context.wrap_socket(request, server_side=True)
+            tls_sock.settimeout(5.0)
+            self.finish_request(tls_sock, client_address)
+        except (ssl.SSLError, OSError):
+            pass
+        except Exception:
+            self.handle_error(tls_sock or request, client_address)
+        finally:
+            self.shutdown_request(tls_sock or request)
+
+
 class MiniWebServer:
     def __init__(
         self,
@@ -272,6 +317,7 @@ class MiniWebServer:
         violations_dir: Path,
         on_control_cmd: Optional[Callable[[str], Tuple[bool, str]]] = None,
         on_esp_bridge: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        on_phone_gps: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         on_stream_frame_sent: Optional[Callable[[], None]] = None,
         on_config_get: Optional[Callable[[], Dict[str, Any]]] = None,
         on_config_update: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
@@ -279,20 +325,26 @@ class MiniWebServer:
         max_stream_fps: float = 10.0,
         jpeg_quality: int = 72,
         enable_live_stream: bool = True,
-        app_iot_dir: Optional[Path] = None,
+        https_port: int = 0,
+        tls_cert_file: Optional[Path] = None,
+        tls_key_file: Optional[Path] = None,
+        tls_ca_file: Optional[Path] = None,
     ):
         self.host = host
         self.port = int(port)
+        self.https_port = int(https_port or 0)
+        self.tls_cert_file = Path(tls_cert_file) if tls_cert_file is not None else None
+        self.tls_key_file = Path(tls_key_file) if tls_key_file is not None else None
+        self.tls_ca_file = Path(tls_ca_file) if tls_ca_file is not None else None
+        self.https_active_port: int = 0
         self.web_mode = web_mode  # 'minimal_server' | 'full_local'
         self.enable_live_stream = bool(enable_live_stream)
         self.access = access
         self.audit = audit
         self.violations_dir = Path(violations_dir)
-        self.app_iot_dir = (
-            Path(app_iot_dir) if app_iot_dir is not None else (Path(__file__).resolve().parents[2] / "APP_IOT")
-        )
         self.on_control_cmd = on_control_cmd
         self.on_esp_bridge = on_esp_bridge
+        self.on_phone_gps = on_phone_gps
         self.on_stream_frame_sent = on_stream_frame_sent
         self.on_config_get = on_config_get
         self.on_config_update = on_config_update
@@ -312,6 +364,8 @@ class MiniWebServer:
 
         self._httpd: Optional[_BoundedHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        self._httpsd: Optional[_BoundedHTTPSServer] = None
+        self._https_thread: Optional[threading.Thread] = None
 
     @property
     def has_stream_clients(self) -> bool:
@@ -478,11 +532,11 @@ class MiniWebServer:
                         {
                             "ok": not parent.audit.audit_degraded,
                             "target": "pi_local",
-                            "app_iot_available": bool(
-                                parent.app_iot_dir and (parent.app_iot_dir / "driver.html").is_file()
-                            ),
+                            "web_ui_removed": True,
                             "web_mode": parent.web_mode,
                             "enable_live_stream": parent.enable_live_stream,
+                            "https_enabled": bool(parent.https_active_port > 0),
+                            "https_port": parent.https_active_port,
                             "stream_clients": stream_clients,
                             "audit_degraded": parent.audit.audit_degraded,
                             "ts": time.time(),
@@ -490,59 +544,23 @@ class MiniWebServer:
                     )
                     return
 
-                app_enabled = parent.enable_live_stream or parent.web_mode == "full_local"
-
-                if path == "/driver":
-                    if not app_enabled:
-                        self._send_json(404, {"ok": False, "error": "ROUTE_DISABLED_IN_SERVER_MODE"})
+                if path in ("/ca.cer", "/ca.crt"):
+                    ca_path = parent.tls_ca_file
+                    if ca_path is None or not ca_path.is_file():
+                        self._send_json(404, {"ok": False, "error": "CA_CERT_NOT_CONFIGURED"})
                         return
-                    if not (parent.app_iot_dir and (parent.app_iot_dir / "driver.html").is_file()):
-                        self._send_json(404, {"ok": False, "error": "APP_IOT_NOT_FOUND"})
-                        return
-                    self.send_response(307)
-                    self.send_header("Location", "/app_iot/driver.html")
-                    self.send_header("Content-Length", "0")
-                    self._send_cors_headers()
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    return
-
-                if path == "/app_iot" or path.startswith("/app_iot/"):
-                    if not app_enabled:
-                        self._send_json(404, {"ok": False, "error": "ROUTE_DISABLED_IN_SERVER_MODE"})
-                        return
-                    raw_rel = path[len("/app_iot/"):] if path.startswith("/app_iot/") else ""
-                    rel_unquoted = unquote(raw_rel)
-                    if "\\" in rel_unquoted or "\x00" in rel_unquoted:
-                        self._send_json(403, {"ok": False, "error": "PATH_TRAVERSAL_FORBIDDEN"})
-                        return
-                    rel_raw = rel_unquoted.lstrip("/")
-                    if not rel_raw or ".." in rel_unquoted.split("/") or ".." in Path(rel_raw).parts:
-                        self._send_json(403, {"ok": False, "error": "PATH_TRAVERSAL_FORBIDDEN"})
-                        return
-                    base_resolved = parent.app_iot_dir.resolve()
-                    target = (base_resolved / rel_raw).resolve()
-                    if not target.is_relative_to(base_resolved):
-                        self._send_json(403, {"ok": False, "error": "PATH_TRAVERSAL_FORBIDDEN"})
-                        return
-                    ctype = ALLOWED_APP_IOT_EXTS.get(target.suffix.lower())
-                    if not ctype:
-                        self._send_json(403, {"ok": False, "error": "FILE_TYPE_FORBIDDEN"})
-                        return
-                    if not target.is_file():
-                        self._send_json(404, {"ok": False, "error": "NOT_FOUND"})
-                        return
-                    data_bytes = target.read_bytes()
+                    ca_bytes = ca_path.read_bytes()
                     self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(data_bytes)))
-                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Type", "application/x-x509-ca-cert")
+                    self.send_header("Content-Disposition", 'attachment; filename="PI_AI_Local_CA.cer"')
+                    self.send_header("Content-Length", str(len(ca_bytes)))
                     self.send_header("Cache-Control", "no-cache")
-                    self._send_cors_headers()
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(data_bytes)
+                    self.wfile.write(ca_bytes)
                     return
+
+                app_enabled = parent.enable_live_stream or parent.web_mode == "full_local"
 
                 if path == "/api/app_status":
                     if not app_enabled:
@@ -780,6 +798,23 @@ class MiniWebServer:
                     self._send_json(200, res)
                     return
 
+                if path == "/api/phone_gps":
+                    if not (parent.web_mode == "full_local" or parent.enable_live_stream):
+                        self._send_json(404, {"ok": False, "error": "ROUTE_DISABLED_IN_SERVER_MODE"})
+                        return
+                    if self._auth("viewer", q) is None:
+                        return
+                    data = self._read_bounded_json()
+                    if data is None:
+                        return
+                    if parent.on_phone_gps is None:
+                        self._send_json(501, {"ok": False, "error": "PHONE_GPS_HANDLER_UNAVAILABLE"})
+                        return
+                    res = parent.on_phone_gps(data)
+                    status_code = 200 if res.get("ok") else 400
+                    self._send_json(status_code, res)
+                    return
+
                 if path == "/api/control":
                     if not (parent.web_mode == "full_local" or parent.enable_live_stream):
                         self._send_json(404, {"ok": False, "error": "ROUTE_DISABLED_IN_SERVER_MODE"})
@@ -824,12 +859,45 @@ class MiniWebServer:
         self._stop.clear()
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="pi-mini-web", daemon=True)
         self._thread.start()
+
+        # Optional parallel local HTTPS listener (e.g. :8443) for offline Web Bluetooth / Geolocation / PWA on phone
+        self.https_active_port = 0
+        if (
+            self.https_port > 0
+            and self.tls_cert_file is not None
+            and self.tls_key_file is not None
+            and self.tls_cert_file.is_file()
+            and self.tls_key_file.is_file()
+        ):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(certfile=str(self.tls_cert_file), keyfile=str(self.tls_key_file))
+            self._httpsd = _BoundedHTTPSServer((self.host, self.https_port), Handler, ssl_context=ctx, max_workers=6)
+            self.https_active_port = int(self._httpsd.server_address[1])
+            self._https_thread = threading.Thread(
+                target=self._httpsd.serve_forever,
+                name="pi-mini-https",
+                daemon=True,
+            )
+            self._https_thread.start()
+
         return actual_port
 
     def close(self) -> None:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
+        if self._httpsd is not None:
+            try:
+                self._httpsd.shutdown()
+                self._httpsd.server_close()
+            except Exception:
+                pass
+            self._httpsd = None
+        if self._https_thread is not None:
+            self._https_thread.join(timeout=2.0)
+            self._https_thread = None
+        self.https_active_port = 0
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()

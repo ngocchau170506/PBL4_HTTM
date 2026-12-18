@@ -23,7 +23,8 @@
     {"cmd": "REST_START", "aliases": ["REST_BREAK_START"], "effect": "Marks driver rest break started"},
     {"cmd": "REST_END", "aliases": ["REST_BREAK_END"], "effect": "Marks driver rest break ended"},
     {"cmd": "CALIBRATE", "aliases": ["CALIBRATE_LOCK", "CAL"], "effect": "Starts 10s MediaPipe 478-point posture & eye baseline calibration on Pi 4 and locks driver_profile.json"},
-    {"cmd": "STATUS", "aliases": ["?"], "effect": "Requests immediate STATUS:{...} JSON snapshot from ESP32 #2"}
+    {"cmd": "STATUS", "aliases": ["?"], "effect": "Requests immediate STATUS:{...} JSON snapshot from ESP32 #2"},
+    {"cmd": "PHGPS:<lat>,<lon>,<spd>,<acc>,<hdg>", "aliases": [], "effect": "Relays smartphone GNSS fallback over BLE -> ESP32 #2 UART (EVT,PHONE_GPS,{...}) -> Pi 4 -> Server when hardware GPS has no fix"}
   ],
   "notifications_esp2_to_phone": [
     {"prefix": "ALERT:", "example": "ALERT:DROWSY|Eye_Closed 2.1s", "meaning": "Real-time safety alert from Pi 4 -> ESP2 -> Phone; includes DROWSY_LEVEL3, DROWSY_RELAPSE, DRIVER_ABSENT, MODE_AUTO; NOTE: ALERT:CALIB_START|10s, ALERT:CALIB_PROGRESS|<n>s, ALERT:CALIB_DONE|locked, ALERT:CALIB_FAIL|<reason>, and ALERT:INFO|... are informational notices (MUST NOT trigger danger siren/red banner!)"},

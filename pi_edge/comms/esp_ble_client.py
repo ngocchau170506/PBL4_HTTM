@@ -51,6 +51,8 @@ def classify_ble_hub_line(line: str) -> Tuple[str, str]:
     if s.startswith("EVT,BLE_STATE,"):
         parts = s.split(",")
         return "BLE_STATE", (parts[2].upper() if len(parts) >= 3 else "UNKNOWN")
+    if s.startswith("EVT,PHONE_GPS,"):
+        return "PHONE_GPS", s[len("EVT,PHONE_GPS,"):].strip()
     if s.startswith("EVT,SURVIVAL_WIFI,") or s.startswith("EVT,SURVIVAL_POST,"):
         parts = s.split(",")
         return "SURVIVAL", (",".join(parts[1:]).upper())
@@ -181,12 +183,14 @@ class EspBleHubClient:
         mode: str = "DISABLED",
         on_ble_action: Optional[Callable[[str], None]] = None,
         on_ble_state: Optional[Callable[[bool], None]] = None,
+        on_phone_gps: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.port = port
         self.baudrate = int(baudrate)
         self.mode = (mode or "DISABLED").strip().upper()
         self.on_ble_action = on_ble_action
         self.on_ble_state = on_ble_state
+        self.on_phone_gps = on_phone_gps
 
         self._serial: Any = None
         self._serial_lock = threading.RLock()
@@ -414,6 +418,40 @@ class EspBleHubClient:
                     self.on_ble_action(key)
                 except Exception:
                     pass
+            return
+
+        if kind == "PHONE_GPS":
+            try:
+                data = json.loads(key)
+                if isinstance(data, dict):
+                    raw_lat = data.get("lat")
+                    raw_lon = data.get("lon")
+                    if is_valid_wgs84(raw_lat, raw_lon):
+                        acc = data.get("accuracy_m")
+                        acc_val = None
+                        if acc is not None:
+                            acc_val = float(acc)
+                            if acc_val < 0.0 or acc_val > 500.0:
+                                return
+                        spd_val = max(0.0, min(260.0, float(data.get("speed_kmh") or 0.0)))
+                        hdg = data.get("heading_deg")
+                        hdg_val = float(hdg) if (hdg is not None and 0.0 <= float(hdg) <= 360.0) else None
+                        alt = data.get("altitude_m")
+                        alt_val = float(alt) if alt is not None else None
+                        clean_gps = {
+                            "is_valid": True,
+                            "lat": round(float(raw_lat), 6),
+                            "lon": round(float(raw_lon), 6),
+                            "speed_kmh": round(spd_val, 1),
+                            "accuracy_m": round(acc_val, 1) if acc_val is not None else None,
+                            "heading_deg": round(hdg_val, 1) if hdg_val is not None else None,
+                            "altitude_m": round(alt_val, 1) if alt_val is not None else None,
+                            "source": str(data.get("source") or "phone_gnss_ble"),
+                        }
+                        if self.on_phone_gps:
+                            self.on_phone_gps(clean_gps)
+            except Exception:
+                pass
             return
 
         if kind == "SURVIVAL":

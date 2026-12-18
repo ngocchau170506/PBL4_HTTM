@@ -114,7 +114,10 @@ static volatile bool bleConnected = false;
 static bool oldBleConnected = false;
 
 static volatile bool bleActionPending = false;
-static char bleActionBuf[96];
+static char bleActionBuf[128];
+static char bleRxAccum[128];
+static size_t bleRxAccumLen = 0;
+static unsigned long bleRxAccumLastMs = 0;
 static portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
 static bool piEverSeen = false;
@@ -413,19 +416,70 @@ class HubServerCallbacks : public BLEServerCallbacks {
   void onDisconnect(BLEServer *server) override {
     (void)server;
     bleConnected = false;
+    portENTER_CRITICAL(&bleMux);
+    bleRxAccumLen = 0;
+    bleRxAccum[0] = '\0';
+    portEXIT_CRITICAL(&bleMux);
   }
 };
+
+static bool startsWithPhgps(const uint8_t *raw, size_t n) {
+  static const char pfx[] = "PHGPS:";
+  if (n < 6) return false;
+  for (size_t i = 0; i < 6; i++) {
+    char c = (char)raw[i];
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c != pfx[i]) return false;
+  }
+  return true;
+}
 
 class HubRxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *pChar) override {
     const uint8_t *raw = pChar->getData();
     size_t n = pChar->getLength();
     if (!raw || n == 0) return;
-    if (n >= sizeof(bleActionBuf)) n = sizeof(bleActionBuf) - 1;
+
+    bool hasNewline = false;
+    for (size_t i = 0; i < n; i++) {
+      if (raw[i] == '\n' || raw[i] == '\r') {
+        hasNewline = true;
+        break;
+      }
+    }
+
     portENTER_CRITICAL(&bleMux);
-    memcpy(bleActionBuf, raw, n);
-    bleActionBuf[n] = '\0';
-    bleActionPending = true;
+    if (!hasNewline && bleRxAccumLen == 0 && !startsWithPhgps(raw, n)) {
+      // Single-packet legacy command without newline (e.g. MUTE/SOS from nRF Connect)
+      size_t cp = (n >= sizeof(bleActionBuf)) ? (sizeof(bleActionBuf) - 1) : n;
+      memcpy(bleActionBuf, raw, cp);
+      bleActionBuf[cp] = '\0';
+      bleActionPending = true;
+    } else {
+      // Line-framed assembly (supports 20-byte BLE MTU chunking for PHGPS:...)
+      for (size_t i = 0; i < n; i++) {
+        char ch = (char)raw[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+          if (bleRxAccumLen > 0) {
+            size_t cp = (bleRxAccumLen >= sizeof(bleActionBuf)) ? (sizeof(bleActionBuf) - 1) : bleRxAccumLen;
+            memcpy(bleActionBuf, bleRxAccum, cp);
+            bleActionBuf[cp] = '\0';
+            bleActionPending = true;
+            bleRxAccumLen = 0;
+            bleRxAccum[0] = '\0';
+          }
+        } else if (bleRxAccumLen < sizeof(bleRxAccum) - 1) {
+          bleRxAccum[bleRxAccumLen++] = ch;
+          bleRxAccum[bleRxAccumLen] = '\0';
+        } else {
+          // Overflow guard: reset partial line cleanly
+          bleRxAccumLen = 0;
+          bleRxAccum[0] = '\0';
+        }
+      }
+      bleRxAccumLastMs = millis();
+    }
     portEXIT_CRITICAL(&bleMux);
   }
 };
@@ -487,9 +541,13 @@ static void processBleEvents(unsigned long now) {
     bleNotifyText(String(gbuf));
   }
 
-  char localCmd[96];
+  char localCmd[128];
   bool hasAction = false;
   portENTER_CRITICAL(&bleMux);
+  if (bleRxAccumLen > 0 && (now - bleRxAccumLastMs) > 1500UL) {
+    bleRxAccumLen = 0;
+    bleRxAccum[0] = '\0';
+  }
   if (bleActionPending) {
     strncpy(localCmd, bleActionBuf, sizeof(localCmd) - 1);
     localCmd[sizeof(localCmd) - 1] = '\0';
@@ -504,6 +562,72 @@ static void processBleEvents(unsigned long now) {
   String up = s;
   up.toUpperCase();
   if (up.length() == 0) return;
+
+  if (up.startsWith("PHGPS:")) {
+    // Phone GNSS fallback uplink over BLE: PHGPS:<lat>,<lon>[,<spd_kmh>[,<acc_m>[,<hdg_deg>]]]
+    String body = s.substring(6);
+    body.trim();
+    String parts[5];
+    int pCount = 0;
+    int start = 0;
+    while (pCount < 5) {
+      int comma = body.indexOf(',', start);
+      if (comma < 0) {
+        parts[pCount++] = body.substring(start);
+        break;
+      }
+      parts[pCount++] = body.substring(start, comma);
+      start = comma + 1;
+    }
+    if (pCount < 2 || parts[0].length() == 0 || parts[1].length() == 0) {
+      bleNotifyText("ERR:PHONE_GPS_INVALID");
+      return;
+    }
+    double lat = parts[0].toDouble();
+    double lon = parts[1].toDouble();
+    bool coordsOk = isfinite(lat) && isfinite(lon)
+                    && fabs(lat) <= 90.0 && fabs(lon) <= 180.0
+                    && (fabs(lat) > 1e-6 || fabs(lon) > 1e-6);
+    if (!coordsOk) {
+      bleNotifyText("ERR:PHONE_GPS_INVALID");
+      return;
+    }
+    double spd = (pCount >= 3 && parts[2].length() > 0) ? parts[2].toDouble() : 0.0;
+    if (!isfinite(spd) || spd < 0.0) spd = 0.0;
+    if (spd > 260.0) spd = 260.0;
+
+    bool hasAcc = (pCount >= 4 && parts[3].length() > 0);
+    double acc = hasAcc ? parts[3].toDouble() : -1.0;
+    if (hasAcc && (!isfinite(acc) || acc < 0.0 || acc > 500.0)) {
+      bleNotifyText("ERR:PHONE_GPS_LOW_ACC");
+      return;
+    }
+
+    bool hasHdg = (pCount >= 5 && parts[4].length() > 0);
+    double hdg = hasHdg ? parts[4].toDouble() : -1.0;
+    if (hasHdg && (!isfinite(hdg) || hdg < 0.0 || hdg > 360.0)) {
+      hasHdg = false;
+    }
+
+    char accBuf[20] = "null";
+    char hdgBuf[20] = "null";
+    if (hasAcc) snprintf(accBuf, sizeof(accBuf), "%.1f", acc);
+    if (hasHdg) snprintf(hdgBuf, sizeof(hdgBuf), "%.1f", hdg);
+
+    char outJson[220];
+    snprintf(
+      outJson,
+      sizeof(outJson),
+      "EVT,PHONE_GPS,{\"is_valid\":true,\"lat\":%.6f,\"lon\":%.6f,\"speed_kmh\":%.1f,\"accuracy_m\":%s,\"heading_deg\":%s,\"source\":\"phone_gnss_ble\"}",
+      lat,
+      lon,
+      spd,
+      accBuf,
+      hdgBuf);
+    Serial.println(outJson);
+    bleNotifyText("OK:PHONE_GPS");
+    return;
+  }
 
   if (up == "MUTE" || up == "MUTE_ALERT" || up == "M") {
     Serial.println("EVT,BLE_ACTION,MUTE_ALERT");

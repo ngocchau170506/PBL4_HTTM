@@ -165,6 +165,18 @@ def pair_phone_with_otp(vehicle_id: str, pair_code: str, driver_id: Optional[str
     return {"vehicle_id": vehicle_id, "driver_id": eff_driver, "driver_phone_token": token, "role": "driver_phone"}
 
 
+def bind_driver_phone_session(vehicle_id: str, token: str, driver_id: Optional[str] = None) -> None:
+    """Bind a direct-login driver_phone session token to a specific vehicle_id (enforces IDOR protection)."""
+    vid = str(vehicle_id or "").strip().upper()
+    if not vid or not token:
+        raise HTTPException(status_code=400, detail="Can vehicle_id va token hop le")
+    with database.tx() as c:
+        c.execute(
+            "INSERT INTO phone_pairings (vehicle_id, pair_code, token, driver_id, status) VALUES (?,?,?,?,'ACTIVE')",
+            (vid, f"ACCT-{secrets.token_hex(4).upper()}", token, driver_id),
+        )
+
+
 def verify_driver_phone_binding(token: str, vehicle_id: Optional[str]) -> None:
     """Block cross-vehicle IDOR: if token was paired to a specific vehicle, enforce exact match."""
     if not token:

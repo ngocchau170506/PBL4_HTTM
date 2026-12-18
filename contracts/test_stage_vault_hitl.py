@@ -272,7 +272,16 @@ class TestStageVaultAndHitl(unittest.TestCase):
                     self.assertEqual(r_fr.status_code, 200)
                     self.assertEqual(len(r_fr.json()["frames"]), 6)
 
-                    # 3. Check Safety Score dropped by 6.0 (100 -> 94)
+                    # 3. Policy: PENDING_REVIEW after CNN does NOT auto-deduct; HUMAN_CONFIRMED deducts 6.0 (100 -> 94)
+                    trip_pending = tc.get("/api/v1/trips?vehicle_id=XE-HITL-01", headers=vwr_h).json()["trips"][0]
+                    self.assertAlmostEqual(trip_pending["safety_score"], 100.0, places=1)
+                    r_conf = tc.post(
+                        "/api/v1/violations/EVT_HITL_001/review",
+                        headers=op_h,
+                        json={"decision": "HUMAN_CONFIRMED", "note": "Xac nhan ngu gat truoc khi kiem tra hoan diem"},
+                    )
+                    self.assertEqual(r_conf.status_code, 200)
+                    self.assertTrue(r_conf.json()["penalty_applied"])
                     trip_before = tc.get("/api/v1/trips?vehicle_id=XE-HITL-01", headers=vwr_h).json()["trips"][0]
                     self.assertAlmostEqual(trip_before["safety_score"], 94.0, places=1)
 

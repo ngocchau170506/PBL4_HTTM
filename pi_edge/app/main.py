@@ -5,9 +5,10 @@ import argparse
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
@@ -16,9 +17,147 @@ if str(ROOT) not in sys.path:
 AUDIO_ESP_ROLES = {"AUDIO_MQ135_NODE", "AUDIO_GPS_NODE"}
 HUB_ESP_ROLES = {"COMMS_BLE_GPS_HUB", "COMMS_BLE_WIFI_HUB"}
 
+from contracts.geo_math import is_valid_wgs84
 from pi_edge.core.access_control import AuditLogger, EdgeAccessController
 from pi_edge.core.config import EdgeConfig, write_runtime_manifest
 from pi_edge.core.telemetry import HardwareSampler, MultiTierMetrics, ThermalPolicy
+
+PHONE_GPS_TTL_S = 30.0
+PHONE_GPS_MAX_ACCURACY_M = 500.0
+
+
+class PhoneGpsFallbackCache:
+    """Thread-safe smartphone GNSS fallback cache (used ONLY when hardware GPS sensor has no fix)."""
+
+    def __init__(self, ttl_s: float = PHONE_GPS_TTL_S) -> None:
+        self.ttl_s = max(5.0, float(ttl_s))
+        self._lock = threading.Lock()
+        self._gps: Optional[Dict[str, Any]] = None
+        self._rx_mono: float = -9999.0
+
+    def ingest(
+        self,
+        raw: Any,
+        *,
+        default_source: str = "phone_gnss_pi",
+        now_mono: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {"ok": False, "accepted": False, "error": "INVALID_PAYLOAD"}
+        gps = raw.get("phone_gps") if isinstance(raw.get("phone_gps"), dict) else raw
+        if not bool(gps.get("is_valid", True)):
+            return {"ok": False, "accepted": False, "error": "PHONE_GPS_NOT_VALID"}
+        raw_lat = gps.get("lat")
+        raw_lon = gps.get("lon")
+        if not is_valid_wgs84(raw_lat, raw_lon):
+            return {"ok": False, "accepted": False, "error": "INVALID_WGS84"}
+        acc_val = None
+        raw_acc = gps.get("accuracy_m", gps.get("accuracy"))
+        if raw_acc is not None:
+            try:
+                acc_val = float(raw_acc)
+            except (TypeError, ValueError):
+                return {"ok": False, "accepted": False, "error": "INVALID_ACCURACY"}
+            if acc_val < 0.0 or acc_val > PHONE_GPS_MAX_ACCURACY_M:
+                return {"ok": False, "accepted": False, "error": f"LOW_ACCURACY_{acc_val:.0f}M"}
+        spd_val = 0.0
+        raw_spd = gps.get("speed_kmh")
+        if raw_spd is None and gps.get("speed_mps") is not None:
+            try:
+                raw_spd = float(gps["speed_mps"]) * 3.6
+            except (TypeError, ValueError):
+                raw_spd = 0.0
+        if raw_spd is not None:
+            try:
+                spd_val = max(0.0, min(260.0, float(raw_spd)))
+            except (TypeError, ValueError):
+                spd_val = 0.0
+        hdg_val = None
+        raw_hdg = gps.get("heading_deg", gps.get("heading"))
+        if raw_hdg is not None:
+            try:
+                hv = float(raw_hdg)
+                if 0.0 <= hv <= 360.0:
+                    hdg_val = round(hv, 1)
+            except (TypeError, ValueError):
+                hdg_val = None
+        alt_val = None
+        raw_alt = gps.get("altitude_m", gps.get("altitude"))
+        if raw_alt is not None:
+            try:
+                alt_val = round(float(raw_alt), 1)
+            except (TypeError, ValueError):
+                alt_val = None
+        clean = {
+            "is_valid": True,
+            "lat": round(float(raw_lat), 6),
+            "lon": round(float(raw_lon), 6),
+            "speed_kmh": round(spd_val, 1),
+            "accuracy_m": round(acc_val, 1) if acc_val is not None else None,
+            "heading_deg": hdg_val,
+            "altitude_m": alt_val,
+            "source": str(gps.get("source") or default_source),
+        }
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._gps = clean
+            self._rx_mono = now_m
+        return {"ok": True, "accepted": True, "phone_gps": dict(clean)}
+
+    def get_fresh(self, now_mono: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if self._gps is None or (now_m - self._rx_mono) > self.ttl_s:
+                return None
+            return dict(self._gps)
+
+    def resolve_effective_gps(
+        self,
+        hw_gps: Optional[Dict[str, Any]],
+        now_mono: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if isinstance(hw_gps, dict) and hw_gps.get("is_valid") and is_valid_wgs84(hw_gps.get("lat"), hw_gps.get("lon")):
+            return hw_gps
+        ph = self.get_fresh(now_mono=now_mono)
+        if ph is not None:
+            return ph
+        return hw_gps if isinstance(hw_gps, dict) else {
+            "lat": None,
+            "lon": None,
+            "speed_kmh": 0.0,
+            "satellites": 0,
+            "is_valid": False,
+            "source": "esp32",
+        }
+
+    def merge_into_bluetooth_block(
+        self,
+        bt_block: Optional[Dict[str, Any]],
+        *,
+        hw_gps_valid: bool,
+        now_mono: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if hw_gps_valid:
+            return bt_block
+        ph = self.get_fresh(now_mono=now_mono)
+        if ph is None:
+            return bt_block
+        if isinstance(bt_block, dict):
+            out = dict(bt_block)
+            out["phone_gps"] = ph
+            if not out.get("phone_connected"):
+                out["phone_connected"] = True
+                if ph.get("source") == "phone_gnss_pi":
+                    out["transport"] = "PI_LOCAL_HTTP"
+                    out["device_id"] = "PHONE_PI_LOCAL"
+            return out
+        return {
+            "hub_connected": False,
+            "phone_connected": True,
+            "transport": "BLE_NUS" if ph.get("source") == "phone_gnss_ble" else "PI_LOCAL_HTTP",
+            "device_id": "ESP32_HUB_BLE" if ph.get("source") == "phone_gnss_ble" else "PHONE_PI_LOCAL",
+            "phone_gps": ph,
+        }
 
 ALERT_TO_VOICE = {
     "DROWSY": "VOICE:1",
@@ -244,6 +383,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
 
     try:
         active_alert_ref = {"type": "NORMAL", "last_active_mono": 0.0}
+        phone_gps_cache = PhoneGpsFallbackCache()
 
         def _get_merged_sensor_snapshot():
             snap = esp.get_sensor_snapshot() if esp is not None else {
@@ -258,10 +398,25 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                     snap["gps"] = hub_gps
             return snap
 
+        def _get_effective_gps(sensor_snap: Optional[Dict[str, Any]] = None, now_mono: Optional[float] = None) -> Dict[str, Any]:
+            base = sensor_snap if isinstance(sensor_snap, dict) else _get_merged_sensor_snapshot()
+            return phone_gps_cache.resolve_effective_gps(base.get("gps"), now_mono=now_mono)
+
+        def _on_phone_gps_ble(gps_data: Dict[str, Any]) -> None:
+            phone_gps_cache.ingest(gps_data, default_source="phone_gnss_ble")
+
+        def _on_phone_gps_http(data: Dict[str, Any]) -> Dict[str, Any]:
+            res = phone_gps_cache.ingest(data, default_source="phone_gnss_pi")
+            if res.get("ok"):
+                hw_valid = bool((_get_merged_sensor_snapshot().get("gps") or {}).get("is_valid"))
+                res["hw_gps_active"] = hw_valid
+                res["forwarded_via"] = "pi_to_server" if cfg.remote_enabled else "pi_local_only"
+            return res
+
         def _on_mute_pressed(sensor_snap):
             if sync is not None:
                 merged = _get_merged_sensor_snapshot()
-                sync.queue_alert_dismissed("PHYSICAL_MUTE_BUTTON", active_alert_ref["type"], gps=merged.get("gps"))
+                sync.queue_alert_dismissed("PHYSICAL_MUTE_BUTTON", active_alert_ref["type"], gps=_get_effective_gps(merged))
 
         def _on_hw_event(evt_name: str, _raw: str):
             if sync is not None and evt_name in ("AUTO_CO2_WARN", "AUTO_CO2_CRIT", "ESP_BROWNOUT"):
@@ -271,7 +426,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                     verification_mode="SINGLE_MODEL_YOLO",
                     duration_seconds=1.0,
                     jpeg_frames=[],
-                    gps=sensor.get("gps"),
+                    gps=_get_effective_gps(sensor),
                     co2_ppm=float(sensor.get("co2_ppm") or 0.0),
                     behavior_detail="esp32_hw_event",
                 )
@@ -393,10 +548,10 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                 esp_ble.send_notify(f"INFO|Da tat loa canh bao - Pi kiem tra lai trong {int(drowsy_esc.probation_s // 60)} phut")
             if sync is not None:
                 sensor = _get_merged_sensor_snapshot()
-                sync.queue_alert_dismissed(source, "DROWSY_LEVEL3_DISMISSED", gps=sensor.get("gps"))
+                sync.queue_alert_dismissed(source, "DROWSY_LEVEL3_DISMISSED", gps=_get_effective_gps(sensor))
             return ok_d, detail_d
 
-        def _handle_set_monitoring_mode(mode_name: str, source: str) -> tuple[bool, str]:
+        def _handle_set_monitoring_mode(mode_name: str, source: str, queue_sync: bool = True) -> tuple[bool, str]:
             now_m = time.monotonic()
             ok_m, detail_m = monitoring.set_mode(mode_name, now_mono=now_m, source=source)
             if ok_m and mode_name == "REST_SLEEP_OFF":
@@ -406,10 +561,15 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                 if esp is not None:
                     esp.send_command("ALARM:OFF", wait_ack=False)
             if ok_m and esp_ble is not None and esp_ble.connected:
-                esp_ble.send_notify(f"INFO|Che do giam sat: {mode_name}")
-            if ok_m and sync is not None:
+                mode_vi = {
+                    "AUTO": "Tự động",
+                    "TEMP_PAUSE_30M": "Tạm tắt vắng mặt 30 phút",
+                    "REST_SLEEP_OFF": "Nghỉ giải lao / Ngủ trên xe",
+                }.get(mode_name, mode_name)
+                esp_ble.send_notify(f"INFO|Chế độ giám sát: {mode_vi}")
+            if ok_m and queue_sync and sync is not None:
                 sensor = _get_merged_sensor_snapshot()
-                sync.queue_alert_dismissed(source, f"MODE_{mode_name}", gps=sensor.get("gps"))
+                sync.queue_alert_dismissed(source, f"MODE_{mode_name}", gps=_get_effective_gps(sensor))
             return ok_m, detail_m
 
         def _exec_cmd(cmd: str):
@@ -441,12 +601,12 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                 return _handle_set_monitoring_mode("REST_SLEEP_OFF", "REMOTE_OPERATOR")
 
             if norm_cmd == "REST_BREAK_REQUEST":
-                active_alert_ref["type"] = "NORMAL"
+                _handle_set_monitoring_mode("REST_SLEEP_OFF", "REMOTE_OPERATOR", queue_sync=False)
                 if esp is not None:
                     esp.send_command("MUTE", wait_ack=False)
                 if sync is not None:
                     sensor = _get_merged_sensor_snapshot()
-                    sync.queue_alert_dismissed("REMOTE_OPERATOR", "REST_BREAK_START", gps=sensor.get("gps"))
+                    sync.queue_alert_dismissed("REMOTE_OPERATOR", "REST_BREAK_START", gps=_get_effective_gps(sensor))
                 return True, "REST_BREAK_ACK"
 
             # If a latched Level-3 drowsy alarm is active and MUTE/STOP arrives, transition cleanly into probation
@@ -460,7 +620,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
             res = esp.send_command(cmd)
             if res.ok and norm_cmd == "MUTE" and sync is not None:
                 sensor = _get_merged_sensor_snapshot()
-                sync.queue_alert_dismissed("REMOTE_OPERATOR", active_alert_ref["type"], gps=sensor.get("gps"))
+                sync.queue_alert_dismissed("REMOTE_OPERATOR", active_alert_ref["type"], gps=_get_effective_gps(sensor))
             return res.ok, (res.ack_line or res.error)
 
         auth_tok = (os.environ.get("REMOTE_AUTH_TOKEN") or os.environ.get("DEVICE_BRIDGE_TOKEN") or "").strip()
@@ -489,7 +649,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                 if esp is not None:
                     esp.send_command("MUTE", wait_ack=False)
                 if sync is not None:
-                    sync.queue_alert_dismissed("PHONE_BLE", active_alert_ref["type"], gps=sensor.get("gps"))
+                    sync.queue_alert_dismissed("PHONE_BLE", active_alert_ref["type"], gps=_get_effective_gps(sensor))
             elif action in ("CALIBRATE", "CALIBRATE_LOCK"):
                 cam_ready = (not cfg.disable_camera) and (cam is not None) and cam.is_opened()
                 if not cam_ready:
@@ -507,18 +667,27 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                     verification_mode="SINGLE_MODEL_YOLO",
                     duration_seconds=1.0,
                     jpeg_frames=[],
-                    gps=sensor.get("gps"),
+                    gps=_get_effective_gps(sensor),
                     co2_ppm=float(sensor.get("co2_ppm") or 0.0),
                     behavior_detail="driver_ble_sos_button",
                 )
-            elif action in ("ACK_AWAKE", "REST_BREAK_START", "REST_BREAK_END") and sync is not None:
-                sync.queue_alert_dismissed("PHONE_BLE", action, gps=sensor.get("gps"))
+            elif action == "REST_BREAK_START":
+                _handle_set_monitoring_mode("REST_SLEEP_OFF", "PHONE_BLE", queue_sync=False)
+                if sync is not None:
+                    sync.queue_alert_dismissed("PHONE_BLE", "REST_BREAK_START", gps=_get_effective_gps(sensor))
+            elif action == "REST_BREAK_END":
+                _handle_set_monitoring_mode("AUTO", "PHONE_BLE", queue_sync=False)
+                if sync is not None:
+                    sync.queue_alert_dismissed("PHONE_BLE", "REST_BREAK_END", gps=_get_effective_gps(sensor))
+            elif action == "ACK_AWAKE" and sync is not None:
+                sync.queue_alert_dismissed("PHONE_BLE", action, gps=_get_effective_gps(sensor))
 
         esp_ble = EspBleHubClient(
             port=esp_ble_port,
             baudrate=esp_ble_baud,
             mode=cfg.esp_ble_mode,
             on_ble_action=_on_ble_action,
+            on_phone_gps=_on_phone_gps_ble,
         )
         esp_ble_started = esp_ble.start()
         hub_role_ok = True if cfg.esp_ble_mode.upper() in ("DISABLED", "MOCK") else (
@@ -560,6 +729,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                     baudrate=esp_ble_baud,
                     mode=cfg.esp_ble_mode,
                     on_ble_action=_on_ble_action,
+                    on_phone_gps=_on_phone_gps_ble,
                 )
                 esp_ble.start()
                 hub_role_ok = _probe_client_whoami(esp_ble, HUB_ESP_ROLES, attempts=2)
@@ -575,6 +745,15 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
             surv_pass = os.environ.get("ESP_SURVIVAL_WIFI_PASS", "")
             esp_ble.sync_runtime_config(cfg.vehicle_id, cfg.server_url, auth_tok, wifi_ssid=surv_ssid, wifi_pass=surv_pass)
 
+        certs_dir = ROOT / "pi_edge" / "deploy" / "certs"
+        tls_cert = Path(os.environ.get("WEB_TLS_CERT") or str(certs_dir / "server.crt"))
+        tls_key = Path(os.environ.get("WEB_TLS_KEY") or str(certs_dir / "server.key"))
+        tls_ca = Path(os.environ.get("WEB_TLS_CA") or str(certs_dir / "pi_ai_root_ca.cer"))
+        try:
+            https_port_cfg = int(os.environ.get("WEB_HTTPS_PORT", "8443") or "0")
+        except ValueError:
+            https_port_cfg = 8443
+
         web = MiniWebServer(
             host=cfg.web_host,
             port=cfg.web_port,
@@ -583,6 +762,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
             audit=audit,
             violations_dir=cfg.storage_dir,
             on_control_cmd=_exec_cmd,
+            on_phone_gps=_on_phone_gps_http,
             on_stream_frame_sent=lambda: metrics.mark("stream"),
             on_config_get=_get_live_config,
             on_config_update=_apply_live_config,
@@ -590,19 +770,17 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
             max_stream_fps=min(cfg.live_stream_max_fps, float(cfg.camera_fps)),
             jpeg_quality=cfg.live_stream_jpeg_quality,
             enable_live_stream=cfg.enable_live_stream,
-            app_iot_dir=ROOT / "APP_IOT",
+            https_port=https_port_cfg,
+            tls_cert_file=tls_cert,
+            tls_key_file=tls_key,
+            tls_ca_file=tls_ca,
         )
         try:
             actual_port = web.start()
             if cfg.enable_live_stream:
                 print(
-                    f"[PI_AI LIVE CAM] Open in browser: http://{sync.local_ip}:{actual_port}/ "
+                    f"[PI_AI LIVE MONITOR] Hardware Live Cam & Telemetry: http://{sync.local_ip}:{actual_port}/ "
                     f"(dang nhap bang WEB_VIEWER_TOKEN hoac /stream?token=<WEB_VIEWER_TOKEN>)",
-                    flush=True,
-                )
-            if cfg.enable_live_stream or cfg.web_mode == "full_local":
-                print(
-                    f"[PI_AI DRIVER APP] Driver App: http://{sync.local_ip}:{actual_port}/driver",
                     flush=True,
                 )
         except OSError as exc:
@@ -715,7 +893,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
             ai_state["thermal_level"] = plan.thermal_level
 
             # 3-Mode Presence & Cabin Monitoring Policy (AUTO / TEMP_PAUSE_30M / REST_SLEEP_OFF)
-            gps_pre = esp_sensor_pre.get("gps") or {}
+            gps_pre = _get_effective_gps(esp_sensor_pre, now_mono=t_loop)
             cam_online = (pkt is not None) and (not bool(pkt.is_stale)) and (ai_state.get("alert_reason") != "NO_CAMERA")
             mon_res = monitoring.update(
                 face_detected=bool(ai_state.get("face_detected", False)),
@@ -895,7 +1073,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                             "verification_mode": ai_state["verification_mode"],
                             "duration_seconds": float(ai_state["duration_seconds"]),
                             "confidence": float(ai_state.get("confidence") or 0.0),
-                            "gps": sensor.get("gps"),
+                            "gps": _get_effective_gps(sensor, now_mono=t_loop),
                             "co2_ppm": float(sensor.get("co2_ppm") or 0.0),
                             "behavior_detail": ai_state["behavior_detail"] or ai_state.get("alert_reason", ""),
                         },
@@ -926,9 +1104,15 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
 
             fps_snap = metrics.snapshot()
             esp_sensor_snap = _get_merged_sensor_snapshot()
+            hw_gps_valid = bool((esp_sensor_snap.get("gps") or {}).get("is_valid"))
             if esp_ble is not None and esp_ble.connected:
                 esp_ble.send_heartbeat_if_due(esp_sensor_snap, now_mono=t_loop, interval_s=1.5)
                 esp_ble.request_status_if_due(now_mono=t_loop, interval_s=10.0)
+            bt_payload = phone_gps_cache.merge_into_bluetooth_block(
+                esp_ble.get_bluetooth_block() if esp_ble else None,
+                hw_gps_valid=hw_gps_valid,
+                now_mono=t_loop,
+            )
             payload = sync.build_telemetry_payload(
                 ai_state=ai_state,
                 hw_snap=hw_snap,
@@ -938,7 +1122,7 @@ def run(cli_mode: Optional[str] = None, max_ticks: Optional[int] = None, live_st
                 mute_state=esp.pop_mute_state_block(),
                 camera_stale=bool(pkt.is_stale) if pkt else True,
                 camera_error=cam.error if cam else "camera_disabled",
-                bluetooth_phone=esp_ble.get_bluetooth_block() if esp_ble else None,
+                bluetooth_phone=bt_payload,
             )
             # Single update_state() per tick (fixes 3x/frame contention!)
             sync.update_state(payload)

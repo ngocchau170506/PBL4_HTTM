@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
@@ -387,8 +388,8 @@ def _extract_token(request: Request) -> Optional[str]:
             if val:
                 return val.strip()
         elif kind == "query":
-            # Query ?token= ONLY allowed for safe read-only GET requests (never mutating POST/DELETE!)
-            if request.method.upper() != "GET":
+            # Query ?token= ONLY allowed for safe read-only GET/HEAD requests (never mutating POST/DELETE!)
+            if request.method.upper() not in ("GET", "HEAD"):
                 continue
             val = request.query_params.get(key)
             if val:
@@ -460,3 +461,185 @@ def require_role(min_role: str):
         return role
 
     return _dep
+
+
+# ---------------------------------------------------------------------------
+# Direct Username / Password Account Store (replaces Web-Admin OTP dependency)
+# ---------------------------------------------------------------------------
+_ACCOUNTS_LOCK = threading.RLock()
+_ACCOUNTS_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
+_ACCOUNTS_MTIME: float = -1.0
+_ACCOUNTS_PATH_CACHED: Optional[Path] = None
+_PBKDF2_ITERS = 120_000
+
+
+def accounts_path() -> Path:
+    return config.DATA_DIR / "accounts.json"
+
+
+def reset_account_cache() -> None:
+    global _ACCOUNTS_CACHE, _ACCOUNTS_MTIME, _ACCOUNTS_PATH_CACHED
+    with _ACCOUNTS_LOCK:
+        _ACCOUNTS_CACHE = None
+        _ACCOUNTS_MTIME = -1.0
+        _ACCOUNTS_PATH_CACHED = None
+
+
+def _hash_password(password: str, salt_hex: Optional[str] = None) -> Tuple[str, str]:
+    salt = salt_hex or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(password).encode("utf-8"),
+        bytes.fromhex(salt),
+        _PBKDF2_ITERS,
+    )
+    return salt, dk.hex()
+
+
+def _verify_password(password: str, salt_hex: str, expected_hash: str) -> bool:
+    if not password or not salt_hex or not expected_hash:
+        return False
+    try:
+        _, actual = _hash_password(password, salt_hex)
+        return hmac.compare_digest(actual, expected_hash)
+    except Exception:
+        return False
+
+
+def _default_bootstrap_accounts() -> Dict[str, Dict[str, Any]]:
+    now_s = time.time()
+    driver_salt, driver_hash = _hash_password(os.environ.get("DEFAULT_DRIVER_PASSWORD", "driver123"))
+    admin_salt, admin_hash = _hash_password(os.environ.get("DEFAULT_ADMIN_PASSWORD", "admin123"))
+    return {
+        "driver": {
+            "username": "driver",
+            "role": "driver_phone",
+            "driver_id": "DRV-01",
+            "driver_name": "Tài xế 01",
+            "vehicle_id": "XE-01",
+            "salt": driver_salt,
+            "password_hash": driver_hash,
+            "active": True,
+            "created_at": now_s,
+        },
+        "admin": {
+            "username": "admin",
+            "role": "admin",
+            "driver_id": "ADMIN-01",
+            "driver_name": "Quản trị viên",
+            "vehicle_id": "XE-01",
+            "salt": admin_salt,
+            "password_hash": admin_hash,
+            "active": True,
+            "created_at": now_s,
+        },
+    }
+
+
+def _atomic_write_accounts(accounts: Dict[str, Dict[str, Any]]) -> None:
+    p = accounts_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(accounts, indent=2, ensure_ascii=False), encoding="utf-8")
+    _restrict_owner_only(tmp)
+    os.replace(tmp, p)
+    _restrict_owner_only(p)
+    reset_account_cache()
+
+
+def _load_accounts() -> Dict[str, Dict[str, Any]]:
+    global _ACCOUNTS_CACHE, _ACCOUNTS_MTIME, _ACCOUNTS_PATH_CACHED
+    p = accounts_path()
+    with _ACCOUNTS_LOCK:
+        if not p.exists():
+            defaults = _default_bootstrap_accounts()
+            _atomic_write_accounts(defaults)
+        try:
+            st = p.stat()
+            if _ACCOUNTS_CACHE is not None and _ACCOUNTS_PATH_CACHED == p and st.st_mtime == _ACCOUNTS_MTIME:
+                return {k: dict(v) for k, v in _ACCOUNTS_CACHE.items()}
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            norm: Dict[str, Dict[str, Any]] = {}
+            for uname, meta in raw.items():
+                if not uname or not isinstance(meta, dict):
+                    continue
+                role = str(meta.get("role") or "")
+                if role not in ROLE_RANK:
+                    continue
+                key = str(uname).strip().lower()
+                norm[key] = {**meta, "username": key, "role": role}
+            _ACCOUNTS_CACHE = norm
+            _ACCOUNTS_MTIME = st.st_mtime
+            _ACCOUNTS_PATH_CACHED = p
+            return {k: dict(v) for k, v in norm.items()}
+        except Exception:
+            return {}
+
+
+def authenticate_account(username: str, password: str) -> Optional[Dict[str, Any]]:
+    uname = str(username or "").strip().lower()
+    if not uname or not password:
+        return None
+    accounts = _load_accounts()
+    rec = accounts.get(uname)
+    if not rec or not rec.get("active", True):
+        return None
+    if not _verify_password(str(password), str(rec.get("salt") or ""), str(rec.get("password_hash") or "")):
+        return None
+    return {
+        "username": rec["username"],
+        "role": rec["role"],
+        "driver_id": rec.get("driver_id") or uname.upper(),
+        "driver_name": rec.get("driver_name") or rec["username"],
+        "vehicle_id": rec.get("vehicle_id") or "XE-01",
+    }
+
+
+def upsert_account(
+    username: str,
+    password: str,
+    role: str = "driver_phone",
+    driver_id: Optional[str] = None,
+    driver_name: Optional[str] = None,
+    vehicle_id: str = "XE-01",
+    active: bool = True,
+) -> Dict[str, Any]:
+    uname = str(username or "").strip().lower()
+    if len(uname) < 3 or len(uname) > 48:
+        raise ValueError("username phai tu 3 den 48 ky tu")
+    if role not in config.ROLES:
+        raise ValueError(f"role khong hop le: {role}")
+    if not password or len(str(password)) < 6:
+        raise ValueError("password phai co it nhat 6 ky tu")
+    salt, pw_hash = _hash_password(str(password))
+    with _ACCOUNTS_LOCK:
+        accounts = _load_accounts()
+        accounts[uname] = {
+            "username": uname,
+            "role": role,
+            "driver_id": str(driver_id or uname.upper()).strip(),
+            "driver_name": str(driver_name or uname).strip(),
+            "vehicle_id": str(vehicle_id or "XE-01").strip().upper(),
+            "salt": salt,
+            "password_hash": pw_hash,
+            "active": bool(active),
+            "updated_at": time.time(),
+        }
+        _atomic_write_accounts(accounts)
+        out = dict(accounts[uname])
+        out.pop("salt", None)
+        out.pop("password_hash", None)
+        return out
+
+
+def list_accounts() -> List[Dict[str, Any]]:
+    accounts = _load_accounts()
+    out: List[Dict[str, Any]] = []
+    for rec in accounts.values():
+        item = dict(rec)
+        item.pop("salt", None)
+        item.pop("password_hash", None)
+        out.append(item)
+    return out

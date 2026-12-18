@@ -113,19 +113,25 @@ def _check_link_03_esp_firmware_parser() -> Tuple[bool, str]:
 
 def _check_link_04_media_and_dashboard() -> Tuple[bool, str]:
     media_src = (ROOT_DIR / "server_ai" / "server_core" / "media.py").read_text(encoding="utf-8")
-    js_src = (ROOT_DIR / "server_ai" / "static" / "dashboard.js").read_text(encoding="utf-8")
-    html_src = (ROOT_DIR / "server_ai" / "static" / "index.html").read_text(encoding="utf-8")
+    expo_api = (ROOT_DIR / "driver_app_expo" / "src" / "services" / "piAiApiService.js").read_text(encoding="utf-8")
+    expo_ble = (ROOT_DIR / "driver_app_expo" / "src" / "services" / "bleHubService.js").read_text(encoding="utf-8")
+    expo_admin = (ROOT_DIR / "driver_app_expo" / "src" / "screens" / "Admin" / "AdminScreen.js").read_text(encoding="utf-8")
 
     for req in ("video/mp4", "video/webm", "libx264", "yuv420p", "list_burst_frame_urls"):
         if req not in media_src:
             return False, f"media.py missing {req}"
-    for req in ("attachToken", "openLiveStream", "openViolationReview", "submitHumanReview", "showStoryboardFrame", "renderDrivers"):
-        if req not in js_src:
-            return False, f"dashboard.js missing {req}"
-    for req in ("drivers-table", "storyboard-slider", "human-review-box", "security-health-box"):
-        if req not in html_src:
-            return False, f"index.html missing #{req}"
-    return True, "H.264/WebM media pipeline & Human-in-the-Loop Dashboard UI 100% aligned"
+    for req in ("loginWithAccount", "/api/v1/auth/account_login", "relayBlePacketToServer"):
+        if req not in expo_api:
+            return False, f"piAiApiService.js missing {req}"
+    for req in ("6e400001-b5a3-f393-e0a9-e50e24dcca9e", "parseBleLine", "isNativeBleAvailable"):
+        if req not in expo_ble:
+            return False, f"bleHubService.js missing {req}"
+    for req in ("fetchAdminVehicles", "resolveAdminDispute", "handleOpenLiveCamera"):
+        if req not in expo_admin:
+            return False, f"AdminScreen.js missing {req}"
+    if (ROOT_DIR / "APP_IOT").exists() or (ROOT_DIR / "server_ai" / "static").exists():
+        return False, "Legacy Web App directories (APP_IOT / server_ai/static) must be removed"
+    return True, "H.264/WebM media pipeline & unified Expo App (Account Login + Admin + BLE) 100% aligned"
 
 
 def _check_link_05_deploy_and_gitignore() -> Tuple[bool, str]:

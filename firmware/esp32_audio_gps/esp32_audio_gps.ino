@@ -59,6 +59,7 @@ Preferences prefs;
 static i2s_chan_handle_t i2sTxChan = NULL;
 #endif
 static bool          isI2sReady           = false;
+static bool          isI2sRunning         = false;
 static int           audioVolumePct       = DEFAULT_VOL_PCT;
 static bool          isPlayingVoice       = false;
 static bool          stopRequested        = false;
@@ -146,6 +147,33 @@ static bool serialReadLine(String &out) {
 }
 
 // ---------------- I2S Audio Engine (ESP32 Core 2.x & 3.x) ----------------
+static void i2sWake() {
+  if (!isI2sReady || isI2sRunning) return;
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  i2s_start(I2S_NUM);
+  i2s_zero_dma_buffer(I2S_NUM);
+  isI2sRunning = true;
+#else
+  if (i2sTxChan != NULL && i2s_channel_enable(i2sTxChan) == ESP_OK) {
+    isI2sRunning = true;
+  }
+#endif
+}
+
+static void i2sSleep() {
+  if (!isI2sReady || !isI2sRunning) return;
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  i2s_zero_dma_buffer(I2S_NUM);
+  i2s_stop(I2S_NUM);
+  isI2sRunning = false;
+#else
+  if (i2sTxChan != NULL) {
+    i2s_channel_disable(i2sTxChan);
+  }
+  isI2sRunning = false;
+#endif
+}
+
 static void initI2S() {
 #if ESP_ARDUINO_VERSION_MAJOR < 3
   i2s_config_t i2s_config = {
@@ -169,12 +197,16 @@ static void initI2S() {
   if (i2s_driver_install(I2S_NUM, &i2s_config, 0, NULL) == ESP_OK) {
     i2s_set_pin(I2S_NUM, &pin_config);
     i2s_zero_dma_buffer(I2S_NUM);
+    // Keep I2S stopped while idle so MAX98357A stays completely silent (0% buzz)
+    i2s_stop(I2S_NUM);
     isI2sReady = true;
+    isI2sRunning = false;
   }
 #else
   i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
   chan_cfg.dma_desc_num  = I2S_DMA_BUF_COUNT;
   chan_cfg.dma_frame_num = I2S_DMA_BUF_LEN;
+  chan_cfg.auto_clear    = true;  // Auto-zero TX DMA descriptors on underrun (prevents idle buzzing!)
   if (i2s_new_channel(&chan_cfg, &i2sTxChan, NULL) != ESP_OK) return;
 
   i2s_std_config_t std_cfg = {};
@@ -186,14 +218,16 @@ static void initI2S() {
   std_cfg.gpio_cfg.dout = (gpio_num_t)I2S_DIN_PIN;
   std_cfg.gpio_cfg.din  = I2S_GPIO_UNUSED;
 
-  if (i2s_channel_init_std_mode(i2sTxChan, &std_cfg) == ESP_OK &&
-      i2s_channel_enable(i2sTxChan) == ESP_OK) {
+  if (i2s_channel_init_std_mode(i2sTxChan, &std_cfg) == ESP_OK) {
+    // Leave channel disabled while idle; i2sWake() enables in <0.3ms right before playback
     isI2sReady = true;
+    isI2sRunning = false;
   }
 #endif
 }
 
 static inline void i2sWriteBlock(const int16_t *buf, size_t bytes, uint32_t timeoutMs) {
+  if (!isI2sRunning) return;
   size_t bytesWritten = 0;
 #if ESP_ARDUINO_VERSION_MAJOR < 3
   i2s_write(I2S_NUM, buf, bytes, &bytesWritten, pdMS_TO_TICKS(timeoutMs));
@@ -205,13 +239,18 @@ static inline void i2sWriteBlock(const int16_t *buf, size_t bytes, uint32_t time
 static void publishTelemetryIfDue(unsigned long now);
 static bool pollDuringAudio(int currentClip);
 
-static void i2sFlushSilence() {
-  int16_t zero[128];
-  memset(zero, 0, sizeof(zero));
-  for (int i = 0; i < (I2S_DMA_BUF_COUNT * I2S_DMA_BUF_LEN * 2) / 128 + 1; i++) {
-    i2sWriteBlock(zero, sizeof(zero), 20);
-    // Keep draining UART RX during DMA flush so STOP/MUTE/WHOAMI never stall
-    pollDuringAudio(-1);
+static void i2sFlushSilence(bool enterIdleSleep = true) {
+  if (isI2sRunning) {
+    int16_t zero[128];
+    memset(zero, 0, sizeof(zero));
+    for (int i = 0; i < (I2S_DMA_BUF_COUNT * I2S_DMA_BUF_LEN * 2) / 128 + 1; i++) {
+      i2sWriteBlock(zero, sizeof(zero), 20);
+      // Keep draining UART RX during DMA flush so STOP/MUTE/WHOAMI never stall
+      pollDuringAudio(-1);
+    }
+    if (enterIdleSleep) {
+      i2sSleep();
+    }
   }
 }
 
@@ -288,6 +327,7 @@ static bool pollDuringAudio(int currentClip) {
 static bool playBeepSegment(int freqHz, int durationMs, bool bypassMute) {
   unsigned long now = millis();
   if (!isI2sReady || (!bypassMute && isBeforeDeadline(now, muteUntilMs))) return false;
+  i2sWake();
   int samples = (I2S_SAMPLE_RATE * durationMs) / 1000;
   int16_t buf[128];
   int idx = 0;
@@ -364,6 +404,7 @@ static void playVoiceClip(int clipId, bool withLeadChime = true, bool bypassMute
   stopRequested = false;
   isPlayingVoice = true;
   digitalWrite(LED_PIN, HIGH);
+  i2sWake();
 
   if (withLeadChime) {
     bool chimeOk = true;

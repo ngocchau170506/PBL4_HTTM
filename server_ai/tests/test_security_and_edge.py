@@ -269,9 +269,21 @@ class TestServerAiSecurityAndCnn(unittest.TestCase):
         self.assertEqual(r206.status_code, 206)
         self.assertEqual(len(r206.content), 32)
 
-        # Trip penalty applied ONLY after CNN confirmed!
+        # Policy: AI confirmation alone (PENDING_REVIEW) NEVER auto-deducts Safety Score!
         trips = self.client.get("/api/v1/trips?vehicle_id=XE-CNN", headers=self.viewer).json()["trips"]
-        self.assertLess(trips[0]["safety_score"], 100.0)
+        self.assertEqual(trips[0]["safety_score"], 100.0)
+        self.assertFalse(bool(rec["penalty_applied"]))
+
+        # Penalty applies ONLY after Operator/Admin explicitly confirms HUMAN_CONFIRMED!
+        r_hr = self.client.post(
+            "/api/v1/violations/EVT_BURST_OK/review",
+            headers=self.operator,
+            json={"decision": "HUMAN_CONFIRMED", "note": "Verified real drowsy event"},
+        )
+        self.assertEqual(r_hr.status_code, 200)
+        self.assertTrue(r_hr.json()["penalty_applied"])
+        trips_after = self.client.get("/api/v1/trips?vehicle_id=XE-CNN", headers=self.viewer).json()["trips"]
+        self.assertLess(trips_after[0]["safety_score"], 100.0)
 
     def test_11_tier2_deep_verifier_rejects_black_false_alarm_no_penalty_and_archives_hard_negative(self):
         self.client.post("/api/v1/telemetry", headers=self.device, json={"vehicle_id": "XE-FP", "gps": {"speed_kmh": 30}})
@@ -337,8 +349,13 @@ class TestServerAiSecurityAndCnn(unittest.TestCase):
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("Secure", set_cookie)
 
-        js_src = (Path(__file__).resolve().parent.parent / "static" / "dashboard.js").read_text(encoding="utf-8")
-        self.assertNotIn("/api/v1/stream/events?token=", js_src)
+        # Legacy Web UI routes MUST be removed (API-only server for Expo client)
+        root_res = self.client.get("/")
+        self.assertEqual(root_res.status_code, 200)
+        self.assertTrue(root_res.json().get("web_ui_removed"))
+        self.assertEqual(self.client.get("/driver").status_code, 404)
+        self.assertEqual(self.client.get("/login").status_code, 404)
+        self.assertEqual(self.client.get("/static/dashboard.js").status_code, 404)
 
     def test_15_bluetooth_hub_does_not_mark_phone_connected_from_usb_hub_alone(self):
         from server_ai.server_core import bluetooth_hub, database
@@ -776,11 +793,36 @@ class TestServerAiSecurityAndCnn(unittest.TestCase):
         self.assertTrue(rev.json()["revoked"])
         self.assertEqual(self.client.post("/api/v1/auth/logout").status_code, 200)
 
-        # 5. Dashboard static guard: no unescaped esp1.vol / esp2.free_heap and never attach TOKEN to external http URLs
-        dash_js = (Path(__file__).resolve().parent.parent / "static" / "dashboard.js").read_text(encoding="utf-8")
-        self.assertNotIn("Vol:${esp1.vol", dash_js)
-        self.assertNotIn("Heap:${esp2.free_heap", dash_js)
-        self.assertIn("isPrivateLanStreamUrl", dash_js)
+        # 5. Direct Account Login (driver & admin) works without OTP or Web Dashboard and enforces IDOR
+        bad_login = self.client.post(
+            "/api/v1/auth/account_login",
+            json={"username": "driver", "password": "wrong-password", "vehicle_id": "XE-A"},
+        )
+        self.assertEqual(bad_login.status_code, 401)
+
+        drv_login = self.client.post(
+            "/api/v1/auth/account_login",
+            json={"username": "driver", "password": "driver123", "vehicle_id": "XE-A"},
+        )
+        self.assertEqual(drv_login.status_code, 200)
+        drv_body = drv_login.json()
+        self.assertEqual(drv_body["role"], "driver_phone")
+        self.assertFalse(drv_body["is_admin"])
+        drv_h = {"Authorization": f"Bearer {drv_body['token']}"}
+        self.assertEqual(self.client.get("/api/v1/phone/status?vehicle_id=XE-A", headers=drv_h).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/phone/status?vehicle_id=XE-B", headers=drv_h).status_code, 403)
+
+        adm_login = self.client.post(
+            "/api/v1/auth/account_login",
+            json={"username": "admin", "password": "admin123", "vehicle_id": "XE-A"},
+        )
+        self.assertEqual(adm_login.status_code, 200)
+        adm_body = adm_login.json()
+        self.assertEqual(adm_body["role"], "admin")
+        self.assertTrue(adm_body["is_admin"])
+        adm_h = {"Authorization": f"Bearer {adm_body['token']}"}
+        self.assertEqual(self.client.get("/api/v1/vehicles", headers=adm_h).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/admin/accounts", headers=adm_h).status_code, 200)
 
     def test_21_real_gps_positioning_engine_no_sample_anchor_track_and_phone_gnss(self):
         """Verify REAL WGS-84/ECEF/UTM/ENU GPS calculation, track history, phone GNSS backup, and NO sample coords."""
@@ -1049,6 +1091,61 @@ class TestServerAiSecurityAndCnn(unittest.TestCase):
         evil_get = self.client.get("/api/v1/health", headers={"Origin": "https://evil.example.com"})
         self.assertEqual(evil_get.status_code, 200)
         self.assertNotIn("access-control-allow-origin", {k.lower() for k in evil_get.headers.keys()})
+
+    def test_24_pi_relayed_phone_gps_fallback_updates_server_and_pbl4_bridge(self):
+        """When hardware GPS sensor has no fix, Pi relays bluetooth_phone.phone_gps -> Server LIVE_PHONE_GNSS & PBL4 bridge."""
+        import time
+        from server_ai.server_core import database, geo_engine
+        from server_ai.server_core.pbl4_bridge import build_pbl4_telemetry_body
+
+        payload = {
+            "schema_version": "1.0.0",
+            "vehicle_id": "XE-PHGPS-1",
+            "timestamp_ms": int(time.time() * 1000),
+            "camera": {"status": "ONLINE", "fps": 20.0, "face_detected": True, "is_stale": False},
+            "gps": {"lat": None, "lon": None, "speed_kmh": 0.0, "satellites": 0, "is_valid": False, "source": "esp32_hub_gps"},
+            "mq135": {"co2_ppm": 480.0, "raw_adc": 300},
+            "pi": {"cpu_temp_c": 52.0, "thermal_level": 0, "throttled": "0x0"},
+            "driver_state": {
+                "alert_state": "NORMAL",
+                "alert_type": "NORMAL",
+                "verification_mode": "SINGLE_MODEL_YOLO",
+                "detected_classes": [],
+            },
+            "esp": {"connected": True},
+            "bluetooth_phone": {
+                "hub_connected": True,
+                "phone_connected": True,
+                "transport": "BLE_NUS",
+                "device_id": "ESP32_HUB_BLE",
+                "phone_gps": {
+                    "is_valid": True,
+                    "lat": 16.062345,
+                    "lon": 108.214567,
+                    "speed_kmh": 31.5,
+                    "accuracy_m": 8.0,
+                    "heading_deg": 95.0,
+                    "source": "phone_gnss_ble",
+                },
+            },
+        }
+        r = self.client.post("/api/v1/telemetry", headers=self.device, json=payload)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["downlink_xyz"]["fix_status"], "LIVE_PHONE_GNSS")
+        self.assertAlmostEqual(body["downlink_xyz"]["lat"], 16.062345, places=5)
+        self.assertAlmostEqual(body["downlink_xyz"]["lon"], 108.214567, places=5)
+
+        v = database.get_vehicle("XE-PHGPS-1")
+        pos = geo_engine.resolve_vehicle_position(v)
+        self.assertEqual(pos["fix_status"], "LIVE_PHONE_GNSS")
+        self.assertTrue(pos["is_live"])
+
+        # PBL4 bridge must use phone_gps fallback when hardware GPS has no fix
+        pbl4_body = build_pbl4_telemetry_body("XE-PHGPS-1", payload)
+        self.assertAlmostEqual(pbl4_body["vi_do_gps"], 16.062345, places=5)
+        self.assertAlmostEqual(pbl4_body["kinh_do_gps"], 108.214567, places=5)
+        self.assertAlmostEqual(pbl4_body["toc_do_kmh"], 31.5, places=1)
 
 
 if __name__ == "__main__":

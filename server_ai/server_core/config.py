@@ -9,7 +9,6 @@ DATA_DIR = Path(os.environ.get("SERVER_DATA_DIR", BASE_DIR / "data"))
 EVIDENCE_DIR = Path(os.environ.get("SERVER_EVIDENCE_DIR", BASE_DIR / "evidence"))
 HARD_NEGATIVES_DIR = DATA_DIR / "hard_negatives"
 DB_PATH = DATA_DIR / "central_server.db"
-STATIC_DIR = BASE_DIR / "static"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -151,6 +150,9 @@ TIER2_VERIFIER_MODE = os.environ.get("TIER2_VERIFIER_MODE", "auto").strip().lowe
 DEEP_CNN_MODEL_PATH = os.environ.get("DEEP_CNN_MODEL_PATH", "").strip()
 DEEP_VERIFIER_WORKERS = int(os.environ.get("DEEP_VERIFIER_WORKERS", 2))
 SERVER_STITCH_MP4 = os.environ.get("SERVER_STITCH_MP4", "1") != "0"
+# Policy: AI NEVER auto-deducts Safety Score while human_review_status is PENDING_REVIEW unless explicitly opted in.
+# Points are deducted ONLY when Operator/Admin confirms HUMAN_CONFIRMED via /api/v1/violations/{event_id}/review.
+AUTO_DEDUCT_PENALTY = os.environ.get("AUTO_DEDUCT_PENALTY", "0").strip().lower() in ("1", "true", "yes")
 
 # Optional PBL4_HTTM Node.js Bridge (A2: disabled by default unless PBL4_BACKEND_URL is set)
 PBL4_BACKEND_URL = os.environ.get("PBL4_BACKEND_URL", "").strip()

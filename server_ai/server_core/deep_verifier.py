@@ -273,9 +273,11 @@ class DeepVerifierEngine:
             eff_trip_id = trip_id or (row["trip_id"] if row else None)
             alert_type = str(meta.get("alert_type") or (row["alert_type"] if row else "") or "")
             hr_status = (row["human_review_status"] if row else None) or "PENDING_REVIEW"
-            # Respect Human-in-the-Loop override: NEVER re-penalize a violation already cleared as false positive!
+            # Respect Human-in-the-Loop policy: do NOT auto-deduct Safety Score while PENDING_REVIEW
+            # unless AUTO_DEDUCT_PENALTY=1 is explicitly enabled; otherwise wait for HUMAN_CONFIRMED review.
             if (
-                verdict.status == "SERVER_CNN_CONFIRMED"
+                config.AUTO_DEDUCT_PENALTY
+                and verdict.status == "SERVER_CNN_CONFIRMED"
                 and not already_penalized
                 and hr_status == "PENDING_REVIEW"
                 and alert_type.strip().upper() not in non_penalty_types

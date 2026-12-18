@@ -3,7 +3,9 @@
 pi.env
 wifi_config.h
 tokens.json
+accounts.json
 .vault/
+pi_edge/deploy/certs/
 server_ai/bin/
 .theia/
 baseline.json
